@@ -1,0 +1,31 @@
+# 开服器配置（包含网页远程令牌，绝不能上传）
+launcher_config.json
+launcher_config.json.corrupt.bak
+
+# HTTPS 证书和私钥
+server.cert
+server.key
+
+# 日志
+*.log
+logs/
+
+# 服务端运行时文件（如果直接在仓库目录里开服）
+eula.txt
+server.properties
+ops.json
+banned-players.json
+banned-ips.json
+whitelist.json
+usercache.json
+world/
+world_nether/
+world_the_end/
+backups/
+libraries/
+versions/
+cache/
+
+# Python
+__pycache__/
+*.pyc
