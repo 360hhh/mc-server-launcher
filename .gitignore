@@ -29,3 +29,6 @@ cache/
 # Python
 __pycache__/
 *.pyc
+
+# 图标临时文件
+_app_icon_tmp.ico

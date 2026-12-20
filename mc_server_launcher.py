@@ -41,8 +41,9 @@ import subprocess
 import threading
 import queue
 import locale
+import gzip
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta, date
 from collections import deque
 
 try:
@@ -54,9 +55,14 @@ except ImportError:
 
 # ──── 常量 ────
 APP_NAME = "MC Server Launcher"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 APP_AUTHOR = "360hhh"
 CONFIG_FILE = "launcher_config.json"
+
+# 应用图标: 深色圆角方块 + 方块图案 (64x64 PNG, 内嵌免外部文件)
+# 透明 ICO: 标题栏/任务栏不显示方块 (透明 PNG 在 Windows 上 alpha 会被丢弃画成黑块,
+# 必须用真正的 .ico + iconbitmap)
+_APP_ICON_ICO = "AAABAAIAEBAAAAAAIABLAAAAJgAAACAgAAAAACAAUwAAAHEAAACJUE5HDQoaCgAAAA1JSERSAAAAEAAAABAIBgAAAB/z/2EAAAASSURBVHicY2AYBaNgFIwCCAAABBAAAVU3WtAAAAAASUVORK5CYIKJUE5HDQoaCgAAAA1JSERSAAAAIAAAACAIBgAAAHN6evQAAAAaSURBVHic7cEBAQAAAIIg/69uSEABAAAA7wYQIAABGUM07gAAAABJRU5ErkJggg=="
 
 
 def _script_dir():
@@ -108,6 +114,16 @@ def _local_ip():
         return "127.0.0.1"
 
 
+def _split_args(text):
+    """拆 JVM 参数。Windows 下用 posix=False 保住路径里的反斜杠, 再去掉包裹引号。"""
+    import shlex
+    if sys.platform == "win32":
+        parts = shlex.split(text, posix=False)
+        return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p
+                for p in parts]
+    return shlex.split(text)
+
+
 def _generate_token(length=16):
     """生成随机访问令牌"""
     return "".join(secrets.choice(TOKEN_CHARS) for _ in range(length))
@@ -122,6 +138,11 @@ def find_java_installations():
         r"C:\Program Files (x86)\Java",
         r"C:\Program Files\Eclipse Adoptium",
         r"C:\Program Files\Microsoft",
+        r"C:\Program Files\Zulu",
+        r"C:\Program Files\Amazon Corretto",
+        r"C:\Program Files\BellSoft",
+        os.path.expandvars(r"%USERPROFILE%\.jdks"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Eclipse Adoptium"),
     ]
     for base in search_dirs:
         if not base or not os.path.isdir(base):
@@ -132,16 +153,14 @@ def find_java_installations():
             if os.path.isfile(direct):
                 candidates.append(direct)
                 break
-        for root, dirs, files in os.walk(base):
-            for d in list(dirs):
-                java_exe = os.path.join(root, d, "bin", "java.exe")
-                java_w = os.path.join(root, d, "bin", "javaw.exe")
+        # 只扫一层子目录 (JDK 都在这一层), 不全盘 walk 卡界面
+        try:
+            for d in os.listdir(base):
+                java_exe = os.path.join(base, d, "bin", "java.exe")
                 if os.path.isfile(java_exe):
                     candidates.append(java_exe)
-                elif os.path.isfile(java_w):
-                    candidates.append(java_w)
-            if len(candidates) > 10:
-                break
+        except Exception:
+            pass
     # 去重排序
     seen = set()
     result = []
@@ -623,8 +642,9 @@ class OpsDialog(tk.Toplevel):
             messagebox.showwarning("部分 UUID 未查到",
                 "以下玩家没查到真实 UUID (未进过服且 Mojang 查询失败), 其记录可能不生效:\n"
                 + ", ".join(unresolved), parent=self)
-        with open(self.ops_file, "w", encoding="utf-8") as f:
+        with open(self.ops_file + ".tmp", "w", encoding="utf-8") as f:
             _json.dump(ops, f, indent=2, ensure_ascii=False)
+        os.replace(self.ops_file + ".tmp", self.ops_file)
         messagebox.showinfo("保存成功", f"已保存 {len(ops)} 个 OP 到 ops.json")
         self.destroy()
 
@@ -728,8 +748,9 @@ class BannedDialog(tk.Toplevel):
         if unresolved:
             messagebox.showwarning("部分 UUID 未查到",
                 "以下玩家没查到真实 UUID, 其封禁记录可能不生效:\n" + ", ".join(unresolved), parent=self)
-        with open(self.ban_file, "w", encoding="utf-8") as f:
+        with open(self.ban_file + ".tmp", "w", encoding="utf-8") as f:
             _json.dump(bans, f, indent=2, ensure_ascii=False)
+        os.replace(self.ban_file + ".tmp", self.ban_file)
         messagebox.showinfo("保存成功", f"已保存 {len(bans)} 条封禁到 banned-players.json")
         self.destroy()
 
@@ -823,6 +844,11 @@ class WebRemoteDialog(tk.Toplevel):
         self.launcher.config["web_remote"] = self.remote_var.get()
         self.launcher.config["web_port"] = self.port_var.get()
         token = self.token_var.get().strip().upper()
+        if token and len(token) < 8:
+            messagebox.showwarning("令牌太短",
+                                   "访问令牌至少 8 位, 太短容易被猜。已为你生成一个随机令牌。",
+                                   parent=self)
+            token = _generate_token()
         self.launcher.config["web_token"] = token if token else _generate_token()
         self.launcher._save_config()
         self.launcher._apply_web_remote()
@@ -1281,16 +1307,18 @@ class WebServer:
         self.thread.start()
 
     def stop(self):
-        if self.server:
-            try:
-                self.server.shutdown()
-            except Exception:
-                pass
-            try:
-                self.server.server_close()
-            except Exception:
-                pass
-            self.server = None
+        server, self.server = self.server, None
+        if server:
+            def _shutdown():
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=_shutdown, daemon=True).start()
 
     def is_running(self):
         return self.server is not None
@@ -1302,6 +1330,7 @@ class WebServer:
         outer = self
 
         class Handler(_http_server.BaseHTTPRequestHandler):
+            timeout = 30   # 慢连接超时, 防连接洪水耗尽线程
             def log_message(inner_self, *args):
                 pass  # 静默
 
@@ -1460,20 +1489,1081 @@ def _decode_server_line(raw, local_enc="utf-8"):
     return max(candidates, key=_score)
 
 
+# ──── 玩家日志查询 ────
+# 数据来源: 服务端 logs/ 下的 latest.log 与按日期轮转的 YYYY-MM-DD-N.log(.gz),
+# 服务器不用开着也能查。只认系统消息格式 (和在线人数统计同一原则),
+# 玩家在聊天里打出同样的字不会误记; 聊天本身按 <名字> 内容 格式单独记录。
+# 登录行里带玩家 IP, 这里不展示。
+# 兼容两种日志格式: 原版/Spigot/Paper 的 [HH:MM:SS] [线程/等级]: 与
+# Forge/NeoForge 的 [31Jul2026 21:07:20.524] [线程/等级] [记录器/]: (中文系统月份写作 7月)。
+
+_LOG_LINE_RE = re.compile(
+    r"^\[(?:(\d{1,2})\s*([A-Za-z]{3,9}|\d{1,2}月|[一二三四五六七八九十]{1,2}月)\s*(\d{4})\s+)?"
+    r"(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\] \[[^\]]+\](?: \[[^\]]*\])?: (.*)$")
+_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+           "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+           "一月": 1, "二月": 2, "三月": 3, "四月": 4, "五月": 5, "六月": 6,
+           "七月": 7, "八月": 8, "九月": 9, "十月": 10, "十一月": 11, "十二月": 12}
+_LOG_FILE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})-(\d+)\.log(\.gz)?$")
+_UUID_FULL_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_UUID_RAW_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_PNAME = r"([\w\u4e00-\u9fff]{1,32})"
+_RE_JOIN = re.compile(rf"^{_PNAME} (?:has )?joined the game$")
+_RE_LEAVE = re.compile(rf"^{_PNAME} left the game$")
+_RE_UUID_LINE = re.compile(rf"^UUID of player {_PNAME} is ([0-9a-fA-F-]{{36}})$")
+_RE_CHAT = re.compile(rf"^(?:\[Not Secure\] )?<{_PNAME}> (.*)$")
+_RE_COMMAND = re.compile(rf"^{_PNAME} issued server command: (.*)$")
+_RE_COMMAND_FEEDBACK = re.compile(rf"^\[{_PNAME}: (.*)\]$")
+_RE_ADVANCEMENT = re.compile(
+    rf"^{_PNAME} has (?:made the advancement|completed the challenge|reached the goal) \[(.+)\]$")
+_RE_ACHIEVEMENT_OLD = re.compile(
+    rf"^{_PNAME} has just earned the achievement \[(.+)\]$")   # 1.12 之前
+_RE_DISCONNECT = re.compile(rf"^{_PNAME} lost connection: (.*)$")
+_RE_KICKED_A = re.compile(rf"^Kicked {_PNAME} from the game:?\s*(.*)$")
+_RE_KICKED_B = re.compile(rf"^{_PNAME} was kicked(?: from the game)?:?\s*(.*)$")
+
+# 原版死亡消息的开头 (名字之后的部分); 只对正在查询的玩家判定, 误判面很小
+_DEATH_STARTERS = (
+    "was slain", "was shot", "was killed", "was fireballed", "was pummeled",
+    "was pricked", "walked into", "drowned", "suffocated", "was squished",
+    "was squashed", "experienced kinetic energy", "blew up", "was blown up",
+    "hit the ground", "fell ", "was doomed to fall", "was impaled",
+    "went up in flames", "burned to death", "was burnt", "went off with a bang",
+    "tried to swim in lava", "was struck by lightning",
+    "discovered the floor was lava", "starved to death", "was poked to death",
+    "was stung", "was obliterated", "died", "withered away",
+    "was frozen to death", "froze to death", "was skewered", "was roasted",
+)
+
+# 事件类型 -> 过滤器分组
+_LOG_EVENT_GROUPS = {
+    "上线": "上下线", "下线": "上下线", "聊天": "聊天", "指令": "指令",
+    "成就": "成就", "死亡": "死亡", "击杀": "死亡",
+    "断线": "断线", "被踢": "断线",
+}
+
+
+def _parse_log_line(line):
+    """解析一行日志 -> (日期或None, 时, 分, 秒, 消息); 不是日志行返回 None。
+    Forge/NeoForge 的行里自带日期, 原版/Spigot/Paper 只有时间, 日期靠文件名推。"""
+    m = _LOG_LINE_RE.match(line)
+    if not m:
+        return None
+    explicit = None
+    if m.group(3):
+        mon_text = m.group(2).lower()
+        month = _MONTHS.get(mon_text[:3]) or _MONTHS.get(mon_text)
+        if month is None and mon_text.endswith("月") and mon_text[:-1].isdigit():
+            month = int(mon_text[:-1])
+        if month:
+            try:
+                explicit = date(int(m.group(3)), month, int(m.group(1)))
+            except ValueError:
+                explicit = None
+    return (explicit, int(m.group(4)), int(m.group(5)), int(m.group(6)), m.group(7))
+
+
+def _fmt_duration(seconds):
+    if seconds is None:
+        return "未知"
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}秒"
+    if seconds < 3600:
+        return f"{seconds // 60}分{seconds % 60}秒"
+    if seconds < 86400:
+        return f"{seconds // 3600}小时{seconds % 3600 // 60}分"
+    return f"{seconds // 86400}天{seconds % 86400 // 3600}小时"
+
+
+def _normalize_uuid(text):
+    """把带/不带连字符的 UUID 统一成小写带连字符形式; 不是 UUID 返回 None。"""
+    t = (text or "").strip()
+    if _UUID_FULL_RE.match(t):
+        return t.lower()
+    if _UUID_RAW_RE.match(t):
+        t = t.lower()
+        return f"{t[0:8]}-{t[8:12]}-{t[12:16]}-{t[16:20]}-{t[20:32]}"
+    return None
+
+
+def _log_files(server_dir, days=None):
+    """列出要扫的日志文件, 按时间先后排好。
+    返回 [(路径, 基准日期或None, 是否latest)]; latest.log 基准日期未知, 扫完再推。"""
+    logs_dir = os.path.join(server_dir, "logs")
+    dated, latest = [], None
+    try:
+        names = os.listdir(logs_dir)
+    except OSError:
+        return []
+    cutoff = None
+    if days:
+        cutoff = datetime.now().date() - timedelta(days=days - 1)
+    for name in names:
+        path = os.path.join(logs_dir, name)
+        if not os.path.isfile(path):
+            continue
+        if name == "latest.log":
+            latest = (path, None, True)
+            continue
+        m = _LOG_FILE_RE.match(name)
+        if not m:
+            continue
+        try:
+            base = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            continue
+        if cutoff and base < cutoff:
+            continue
+        dated.append((base, int(m.group(4)), path))
+    dated.sort()
+    result = [(path, base, False) for base, _seq, path in dated]
+    if latest:
+        result.append(latest)
+    return result
+
+
+def _known_players_from_json(server_dir):
+    """从 usercache / ops / 封禁 / 白名单里收集已知玩家 name.lower() -> {name, uuid}。"""
+    players = {}
+    for fname in ("usercache.json", "ops.json", "banned-players.json", "whitelist.json"):
+        try:
+            with open(os.path.join(server_dir, fname), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(data, list):
+            continue
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            rec = players.setdefault(name.lower(), {"name": name, "uuid": None})
+            if entry.get("uuid") and not rec["uuid"]:
+                rec["uuid"] = _normalize_uuid(str(entry["uuid"]))
+    return players
+
+
+def _candidate_needles(want_names):
+    """要在原始字节里找的关键词 (小写): (字节串, 是否要求名字边界)。
+    模组服日志动辄几百万行刷屏, 逐行解码处理会把界面拖卡;
+    先用 bytes.find 在 C 层定位候选行, 只解码真正相关的那几行。"""
+    if want_names is None:
+        return [(b"joined the game", False), (b"uuid of player", False)]
+    needles = []
+    for name in want_names:
+        for enc in ("utf-8", "gbk"):
+            try:
+                needles.append((name.encode(enc).lower(), True))
+            except Exception:
+                pass
+    needles += [(b"stopping the server", False), (b"stopping server", False)]
+    return needles
+
+
+def _is_name_boundary(data, start, end):
+    """名字前后必须是分隔符, 避免玩家名叫 x 时匹配到刷屏行里的 x=坐标。"""
+    before = data[start - 1:start] if start > 0 else b" "
+    after = data[end:end + 1] if end < len(data) else b" "
+    return before in b" <[:" and after in b" >:]\r\n"
+
+
+def _candidate_lines(path, needles):
+    """取出一个日志文件里所有候选行 (bytes, 不含换行), 按出现顺序。
+    额外带上每天 00:00 那一分钟的行作日期锚点, 帮原版格式判断跨零点。"""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return []
+    if size > 64 * 1024 * 1024 or path.endswith(".gz"):
+        # 超大文件逐行筛, 周期性让出 GIL 不拖界面
+        lines = []
+        try:
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                for i, raw in enumerate(f):
+                    low = raw.lower()
+                    if b"[00:00:" in low[:10] or any(
+                            n in low and (not b or _is_name_boundary(
+                                low, low.find(n), low.find(n) + len(n)))
+                            for n, b in needles):
+                        lines.append(raw.rstrip(b"\r\n"))
+                    if i % 50000 == 49999:
+                        time.sleep(0.001)
+        except Exception:
+            pass
+        return lines
+    try:
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rb") as f:
+            data = f.read()
+    except Exception:
+        return []
+    lowered = data.lower()
+    starts = set()
+    for needle, boundary in needles:
+        pos = lowered.find(needle)
+        while pos != -1:
+            if not boundary or _is_name_boundary(lowered, pos, pos + len(needle)):
+                starts.add(lowered.rfind(b"\n", 0, pos) + 1)
+            pos = lowered.find(needle, pos + 1)
+    pos = lowered.find(b"\n[00:00:")
+    while pos != -1:
+        starts.add(pos + 1)
+        pos = lowered.find(b"\n[00:00:", pos + 1)
+    if lowered.startswith(b"[00:00:"):
+        starts.add(0)
+    lines = []
+    for start in sorted(starts):
+        end = data.find(b"\n", start)
+        lines.append(data[start:end if end != -1 else len(data)].rstrip(b"\r"))
+    return lines
+
+
+def _scan_logs(server_dir, days=None, want_names=None, progress=None):
+    """扫一遍日志。
+    want_names 为 None 时只建玩家索引 (谁上过线、UUID、次数、首末时间);
+    给定名字集合 (小写) 时同时收集这些玩家的全部事件。
+    返回 (index, events); index: name.lower() -> {name, uuid, joins, first, last}
+    events: [{dt, type, name, detail}] 按时间先后; 服务器停止记为内部事件 _stop。"""
+    index = {}
+    events = []
+    files = _log_files(server_dir, days)
+    total = len(files)
+    needles = _candidate_needles(want_names)
+    local_enc = locale.getpreferredencoding(False) or "utf-8"
+    for idx, (path, base_date, is_latest) in enumerate(files):
+        if progress:
+            progress(f"正在扫描 {os.path.basename(path)} ({idx + 1}/{total})…")
+        parsed = []   # (显式日期或None, 时, 分, 秒, msg)
+        for raw in _candidate_lines(path, needles):
+            if not raw:
+                continue
+            line = raw.decode("ascii") if raw.isascii() else _decode_server_line(raw, local_enc)
+            item = _parse_log_line(line)
+            if item:
+                parsed.append(item)
+        if not parsed:
+            continue
+        if is_latest and all(p[0] is None for p in parsed):
+            # 原版格式的 latest.log 没有日期: 以文件最后修改日为最后一天往回推
+            rollovers = 0
+            prev_sec = None
+            for _d, hh, mm, ss, _msg in parsed:
+                cur = hh * 3600 + mm * 60 + ss
+                if prev_sec is not None and cur < prev_sec - 3600:
+                    rollovers += 1
+                prev_sec = cur
+            try:
+                mtime_date = datetime.fromtimestamp(os.path.getmtime(path)).date()
+            except OSError:
+                mtime_date = datetime.now().date()
+            base_date = mtime_date - timedelta(days=rollovers)
+        offset = 0
+        prev_sec = None
+        for explicit_date, hh, mm, ss, msg in parsed:
+            cur_sec = hh * 3600 + mm * 60 + ss
+            if explicit_date is not None:
+                day = explicit_date
+                base_date = explicit_date
+                offset = 0
+            else:
+                # 时间大幅倒退 = 跨过零点, 日期往后推一天
+                if prev_sec is not None and cur_sec < prev_sec - 3600:
+                    offset += 1
+                day = base_date + timedelta(days=offset)
+            prev_sec = cur_sec
+            dt = datetime.combine(day, datetime.min.time()).replace(
+                hour=hh, minute=mm, second=ss)
+            _handle_log_msg(msg, dt, index,
+                            events if want_names is not None else None, want_names)
+        time.sleep(0)   # 文件之间让一下界面线程
+    return index, events
+
+
+def _handle_log_msg(msg, dt, index, events, want_names):
+    """处理一行日志消息: 更新索引, 需要时收集事件。"""
+    # UUID 行: 建 name <-> uuid 对应 (改名玩家靠它串起来)
+    if "UUID of player" in msg:
+        m = _RE_UUID_LINE.match(msg)
+        if m:
+            rec = index.setdefault(m.group(1).lower(),
+                                   {"name": m.group(1), "uuid": None,
+                                    "joins": 0, "first": None, "last": None})
+            rec["uuid"] = _normalize_uuid(m.group(2)) or rec["uuid"]
+        return
+
+    if msg.endswith("joined the game"):
+        m = _RE_JOIN.match(msg)
+        if m:
+            name = m.group(1)
+            rec = index.setdefault(name.lower(),
+                                   {"name": name, "uuid": None,
+                                    "joins": 0, "first": None, "last": None})
+            rec["joins"] += 1
+            if rec["first"] is None:
+                rec["first"] = dt
+            rec["last"] = dt
+            if events is not None and name.lower() in want_names:
+                events.append({"dt": dt, "type": "上线", "name": name, "detail": "上线"})
+            return
+
+    if events is None:
+        return
+
+    # 服务器停止: 内部事件, 用来给没下线记录的会话收尾, 不展示
+    if msg.startswith(("Stopping the server", "Stopping server")):
+        events.append({"dt": dt, "type": "_stop", "name": "", "detail": ""})
+        return
+
+    # 只关心目标玩家: 名字不在这行里就不用往下匹配了 (击杀行里目标是凶手, 也含名字)
+    hit_names = [n for n in want_names
+                 if re.search(rf"\b{re.escape(n)}\b", msg, re.IGNORECASE)]
+    if not hit_names:
+        return
+
+    def _add(etype, name, detail):
+        if name.lower() in want_names:
+            events.append({"dt": dt, "type": etype, "name": name, "detail": detail})
+
+    if msg.startswith("<") or msg.startswith("[Not Secure] <"):
+        m = _RE_CHAT.match(msg)
+        if m:
+            _add("聊天", m.group(1), m.group(2))
+        return
+    if msg.startswith("["):
+        # Forge/NeoForge 没有 issued server command, 指令以反馈行形式出现: [名字: 内容]
+        m = _RE_COMMAND_FEEDBACK.match(msg)
+        if m:
+            _add("指令", m.group(1), m.group(2))
+        return
+    if msg.endswith("left the game"):
+        m = _RE_LEAVE.match(msg)
+        if m:
+            _add("下线", m.group(1), "下线")
+            return
+    if "issued server command:" in msg:
+        m = _RE_COMMAND.match(msg)
+        if m:
+            _add("指令", m.group(1), m.group(2))
+            return
+    if "has made the advancement" in msg or "has completed the challenge" in msg \
+            or "has reached the goal" in msg or "has just earned the achievement" in msg:
+        m = _RE_ADVANCEMENT.match(msg) or _RE_ACHIEVEMENT_OLD.match(msg)
+        if m:
+            _add("成就", m.group(1), f"达成成就 [{m.group(2)}]")
+            return
+    if "lost connection:" in msg:
+        m = _RE_DISCONNECT.match(msg)
+        if m:
+            _add("断线", m.group(1), m.group(2))
+            return
+    if "kicked" in msg.lower():
+        m = _RE_KICKED_A.match(msg) or _RE_KICKED_B.match(msg)
+        if m:
+            reason = (m.group(2) or "").strip().strip("'\"")
+            _add("被踢", m.group(1), f"被踢出服务器" + (f": {reason}" if reason else ""))
+            return
+    # 死亡: 名字开头 + 死亡句式; 击杀: 别人死于目标玩家之手
+    for lower in hit_names:
+        found = re.search(rf"\b{re.escape(lower)}\b", msg, re.IGNORECASE)
+        orig = found.group(0) if found else lower
+        if msg.startswith(orig + " "):
+            rest = msg[len(orig) + 1:]
+            if rest.startswith(_DEATH_STARTERS):
+                _add("死亡", orig, msg)
+                return
+        elif re.search(rf"\bby {re.escape(orig)}(?:\s|$)", msg):
+            _add("击杀", orig, msg)
+            return
+
+
+def _build_sessions(events, server_running=False, now=None):
+    """把事件配成上线会话, 并给下线事件补上本次在线时长、合并断线原因。
+    返回 (展示用事件, 会话列表); 会话: {name, start, end, seconds, note}"""
+    now = now or datetime.now()
+    # 断线原因紧跟下线 (15 秒内) 时并入下线行, 不单独占一行
+    merged = []
+    for i, ev in enumerate(events):
+        if ev["type"] == "断线":
+            nxt = events[i + 1] if i + 1 < len(events) else None
+            if nxt and nxt["type"] == "下线" and nxt["name"].lower() == ev["name"].lower() \
+                    and (nxt["dt"] - ev["dt"]).total_seconds() <= 15:
+                nxt = dict(nxt)
+                nxt["detail"] = f"下线 ({ev['detail']})" if ev["detail"] else "下线"
+                events[i + 1] = nxt
+                continue
+        merged.append(ev)
+
+    sessions = []
+    open_sessions = {}   # name.lower() -> session
+    shown = []
+    for ev in merged:
+        if ev["type"] == "_stop":
+            for sess in open_sessions.values():
+                sess["end"] = ev["dt"]
+                sess["seconds"] = (ev["dt"] - sess["start"]).total_seconds()
+                sess["note"] = "服务器关闭"
+            open_sessions.clear()
+            continue
+        shown.append(ev)
+        key = ev["name"].lower()
+        if ev["type"] == "上线":
+            if key in open_sessions:
+                old = open_sessions.pop(key)
+                old["end"] = ev["dt"]
+                old["seconds"] = (ev["dt"] - old["start"]).total_seconds()
+                old["note"] = "无下线记录"
+            sess = {"name": ev["name"], "start": ev["dt"], "end": None,
+                    "seconds": None, "note": ""}
+            sessions.append(sess)
+            open_sessions[key] = sess
+        elif ev["type"] == "下线" and key in open_sessions:
+            sess = open_sessions.pop(key)
+            sess["end"] = ev["dt"]
+            sess["seconds"] = (ev["dt"] - sess["start"]).total_seconds()
+            ev["detail"] += f" · 本次在线 {_fmt_duration(sess['seconds'])}"
+    for sess in open_sessions.values():
+        if server_running:
+            sess["seconds"] = (now - sess["start"]).total_seconds()
+            sess["note"] = "在线中"
+        else:
+            sess["note"] = "未正常下线"
+    return shown, sessions
+
+
+class PlayerLogDialog(tk.Toplevel):
+    """玩家日志查询: 按角色名或 UUID 查上下线时间与玩家动态。"""
+
+    _RANGES = [("全部日志", None), ("最近 90 天", 90), ("最近 30 天", 30)]
+    _GROUPS = ["上下线", "聊天", "指令", "成就", "死亡", "断线"]
+
+    def __init__(self, parent, server_dir, server_running=False):
+        super().__init__(parent)
+        self.server_dir = server_dir
+        self.server_running = server_running
+        self.title("玩家日志查询")
+        self.geometry("900x580")
+        self.minsize(720, 440)
+        self.transient(parent)
+        self._index = {}            # 日志索引 name.lower() -> 记录
+        self._json_players = {}     # usercache 等文件里的已知玩家
+        self._merged = {}
+        self._events = []           # 当前玩家展示用事件 (时间正序)
+        self._sessions = []
+        self._summary_text = ""
+        self._scan_token = 0
+        self._result_queue = queue.Queue()
+        self._closed = False
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(100, self._poll_results)
+        self._start_index_scan()
+
+    # ──── 界面 ────
+    def _build_ui(self):
+        main = ttk.Frame(self, padding=10)
+        main.pack(fill="both", expand=True)
+
+        top = ttk.Frame(main)
+        top.pack(fill="x")
+        ttk.Label(top, text="玩家名或 UUID:").pack(side="left")
+        self.query_var = tk.StringVar()
+        entry = ttk.Entry(top, textvariable=self.query_var, width=38)
+        entry.pack(side="left", padx=6)
+        entry.bind("<Return>", lambda e: self._do_query())
+        entry.focus_set()
+        self.query_btn = ttk.Button(top, text="查询", style="Primary.TButton",
+                                    command=self._do_query)
+        self.query_btn.pack(side="left", padx=2)
+        ttk.Label(top, text="范围:").pack(side="left", padx=(14, 4))
+        self.range_var = tk.StringVar(value=self._RANGES[0][0])
+        range_box = ttk.Combobox(top, textvariable=self.range_var, state="readonly",
+                                 values=[r[0] for r in self._RANGES], width=10)
+        range_box.pack(side="left")
+        range_box.bind("<<ComboboxSelected>>", lambda e: self._start_index_scan())
+
+        body = ttk.Frame(main)
+        body.pack(fill="both", expand=True, pady=(8, 0))
+
+        # 左侧玩家列表
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="y")
+        ttk.Label(left, text="上过线的玩家").pack(anchor="w")
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill="both", expand=True, pady=(4, 0))
+        self.player_list = tk.Listbox(
+            list_frame, width=24, exportselection=False,
+            background="#1c1f20", foreground="#e6e9ec",
+            selectbackground="#054754", selectforeground="#f4f7f8",
+            relief="flat", highlightthickness=0,
+            font=("Microsoft YaHei", 9))
+        self.player_list.pack(side="left", fill="both", expand=True)
+        list_scroll = ttk.Scrollbar(list_frame, command=self.player_list.yview)
+        list_scroll.pack(side="right", fill="y")
+        self.player_list.configure(yscrollcommand=list_scroll.set)
+        self.player_list.bind("<<ListboxSelect>>", self._on_list_select)
+        self._list_names = []
+
+        # 右侧汇总 + 过滤 + 时间线
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        self.summary_label = ttk.Label(right, text="正在扫描日志…", justify="left")
+        self.summary_label.pack(anchor="w", fill="x")
+        # 汇总行比较长, 按窗口宽度自动换行, 免得右边被截掉
+        def _wrap(event):
+            width = max(300, event.width - 4)
+            if int(self.summary_label.cget("wraplength") or 0) != width:
+                self.summary_label.config(wraplength=width)
+        self.summary_label.bind("<Configure>", _wrap)
+
+        filter_row = ttk.Frame(right)
+        filter_row.pack(fill="x", pady=(6, 4))
+        ttk.Label(filter_row, text="显示:").pack(side="left")
+        self.filter_vars = {}
+        for group in self._GROUPS:
+            var = tk.BooleanVar(value=True)
+            self.filter_vars[group] = var
+            ttk.Checkbutton(filter_row, text=group, variable=var,
+                            command=self._redraw_events).pack(side="left", padx=3)
+
+        tree_frame = ttk.Frame(right)
+        tree_frame.pack(fill="both", expand=True)
+        cols = ("time", "type", "detail")
+        self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings")
+        self.tree.heading("time", text="时间")
+        self.tree.heading("type", text="类型")
+        self.tree.heading("detail", text="内容")
+        self.tree.column("time", width=140, stretch=False)
+        self.tree.column("type", width=56, stretch=False, anchor="center")
+        self.tree.column("detail", width=480)
+        self.tree.pack(side="left", fill="both", expand=True)
+        tree_scroll = ttk.Scrollbar(tree_frame, command=self.tree.yview)
+        tree_scroll.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        for tag, color in (("上线", "#5f8f5f"), ("下线", "#888888"),
+                           ("指令", "#8a7f5c"), ("成就", "#7a6a9a"),
+                           ("死亡", "#c0504d"), ("击杀", "#c0504d"),
+                           ("断线", "#b98a1c"), ("被踢", "#b98a1c")):
+            self.tree.tag_configure(tag, foreground=color)
+
+        bottom = ttk.Frame(main)
+        bottom.pack(fill="x", pady=(8, 0))
+        self.status_label = ttk.Label(bottom, text="", style="Muted.TLabel")
+        self.status_label.pack(side="left")
+        ttk.Button(bottom, text="关闭", command=self._on_close).pack(side="right", padx=4)
+        ttk.Button(bottom, text="导出记录", command=self._export).pack(side="right", padx=4)
+
+    # ──── 扫描 (后台线程, 结果经队列回主线程) ────
+    def _days(self):
+        for label, days in self._RANGES:
+            if label == self.range_var.get():
+                return days
+        return None
+
+    def _set_status(self, text):
+        self.status_label.config(text=text)
+
+    def _start_index_scan(self):
+        self._scan_token += 1
+        token = self._scan_token
+        self._events = []
+        self._sessions = []
+        self._redraw_events()
+        self.summary_label.config(text="正在扫描日志…")
+        self.query_btn.config(state="disabled")
+        days = self._days()   # tkinter 变量只能在主线程读, 先取好再传给子线程
+
+        def _work():
+            try:
+                json_players = _known_players_from_json(self.server_dir)
+                index, _ = _scan_logs(
+                    self.server_dir, days,
+                    progress=lambda t: self._result_queue.put(("status", token, t)))
+                self._result_queue.put(("index", token, (index, json_players)))
+            except Exception as e:
+                self._result_queue.put(("error", token, str(e)))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _start_event_scan(self, names, uuid, display):
+        self._scan_token += 1
+        token = self._scan_token
+        self.query_btn.config(state="disabled")
+        self._set_status(f"正在查询 {display} 的记录…")
+        days = self._days()
+
+        def _work():
+            try:
+                _, events = _scan_logs(
+                    self.server_dir, days, want_names=set(names),
+                    progress=lambda t: self._result_queue.put(("status", token, t)))
+                self._result_queue.put(("events", token, (events, names, uuid, display)))
+            except Exception as e:
+                self._result_queue.put(("error", token, str(e)))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _poll_results(self):
+        if self._closed:
+            return
+        try:
+            while True:
+                kind, token, payload = self._result_queue.get_nowait()
+                if token != self._scan_token:
+                    continue
+                if kind == "status":
+                    self._set_status(payload)
+                elif kind == "index":
+                    self._on_index_done(*payload)
+                elif kind == "events":
+                    self._on_events_done(*payload)
+                elif kind == "error":
+                    self.query_btn.config(state="normal")
+                    self._set_status(f"扫描出错: {payload}")
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_results)
+
+    def _on_index_done(self, index, json_players):
+        self._index = index
+        self._json_players = json_players
+        self.query_btn.config(state="normal")
+        # 合并: 日志里上过线的 + 文件里已知但日志里没出现的
+        merged = dict(index)
+        for lower, rec in json_players.items():
+            if lower not in merged:
+                merged[lower] = {"name": rec["name"], "uuid": rec["uuid"],
+                                 "joins": 0, "first": None, "last": None}
+            elif not merged[lower].get("uuid") and rec["uuid"]:
+                merged[lower]["uuid"] = rec["uuid"]
+        self._merged = merged
+        ordered = sorted(merged.values(),
+                         key=lambda r: (r["last"] is None,
+                                        -(r["last"].timestamp() if r["last"] else 0)))
+        self.player_list.delete(0, "end")
+        self._list_names = []
+        for rec in ordered:
+            suffix = f"  ({rec['joins']}次)" if rec["joins"] else "  (日志中无记录)"
+            self.player_list.insert("end", rec["name"] + suffix)
+            self._list_names.append(rec["name"])
+        if not ordered:
+            self.summary_label.config(
+                text="没扫到玩家记录。确认服务端目录选对了, 且 logs 文件夹里有日志。")
+            self._set_status("")
+        else:
+            self.summary_label.config(text="点左侧玩家, 或在上方输入玩家名 / UUID 查询。")
+            self._set_status(f"共 {len(ordered)} 个玩家")
+
+    # ──── 查询 ────
+    def _on_list_select(self, event=None):
+        sel = self.player_list.curselection()
+        if not sel:
+            return
+        name = self._list_names[sel[0]]
+        self.query_var.set(name)
+        self._do_query()
+
+    def _do_query(self):
+        query = self.query_var.get().strip()
+        if not query:
+            return
+        merged = self._merged
+        uuid = _normalize_uuid(query)
+        if uuid:
+            names = [lower for lower, rec in merged.items() if rec.get("uuid") == uuid]
+            if not names:
+                self._set_status("这个 UUID 在日志和 usercache 里都没出现过, 查不到对应玩家。")
+                return
+            display = " / ".join(merged[n]["name"] for n in names)
+            self._start_event_scan(names, uuid, display)
+            return
+        lower = query.lower()
+        if lower in merged:
+            rec = merged[lower]
+            # 同一 UUID 的其他名字 (改过名) 一起查
+            names = [lower]
+            if rec.get("uuid"):
+                names = [n for n, r in merged.items() if r.get("uuid") == rec["uuid"]]
+            self._start_event_scan(names, rec.get("uuid"), rec["name"])
+            return
+        candidates = [rec["name"] for n, rec in merged.items() if lower in n]
+        if len(candidates) == 1:
+            self.query_var.set(candidates[0])
+            self._do_query()
+        elif candidates:
+            self._set_status("找到多个相近玩家: " + ", ".join(sorted(candidates)[:8])
+                             + " — 点左侧列表选择。")
+        else:
+            self._set_status(f"没找到玩家「{query}」。可以输完整 UUID 再试。")
+
+    def _on_events_done(self, events, names, uuid, display):
+        self.query_btn.config(state="normal")
+        shown, sessions = _build_sessions(events, self.server_running)
+        self._events = shown
+        self._sessions = sessions
+        self._summary_text = self._make_summary(names, uuid, display, shown, sessions)
+        self.summary_label.config(text=self._summary_text)
+        self._set_status(f"共 {len(shown)} 条记录 (最近的在最上面)")
+        self._redraw_events()
+
+    def _make_summary(self, names, uuid, display, events, sessions):
+        lines = [display + (f"    UUID: {uuid}" if uuid else "    UUID: 未知")]
+        if len(names) > 1:
+            lines[0] += "    (含曾用名, 已合并)"
+        if sessions:
+            total = sum(s["seconds"] or 0 for s in sessions)
+            longest = max((s["seconds"] or 0) for s in sessions)
+            first = sessions[0]["start"].strftime("%Y-%m-%d %H:%M")
+            last = sessions[-1]["start"].strftime("%Y-%m-%d %H:%M")
+            lines.append(f"首次上线 {first} · 最近上线 {last} · 上线 {len(sessions)} 次"
+                         f" · 累计在线 {_fmt_duration(total)} · 最长一次 {_fmt_duration(longest)}")
+            last_sess = sessions[-1]
+            if last_sess["note"] == "在线中":
+                lines.append(f"当前在线中, 本次已在线 {_fmt_duration(last_sess['seconds'])}")
+            elif last_sess["note"]:
+                lines.append(f"最近一次会话: {last_sess['note']}"
+                             + (f", 在线 {_fmt_duration(last_sess['seconds'])}"
+                                if last_sess["seconds"] is not None else ""))
+        elif events:
+            lines.append("日志里有这个玩家的动态, 但没有完整的上线记录 (可能在所选范围之前就已上线)。")
+        else:
+            lines.append("所选范围内没有这个玩家的记录。")
+        return "\n".join(lines)
+
+    def _redraw_events(self):
+        if not hasattr(self, "tree"):
+            return
+        self.tree.delete(*self.tree.get_children())
+        enabled = {g for g, var in self.filter_vars.items() if var.get()}
+        for ev in reversed(self._events):
+            if _LOG_EVENT_GROUPS.get(ev["type"]) not in enabled:
+                continue
+            self.tree.insert("", "end",
+                             values=(ev["dt"].strftime("%Y-%m-%d %H:%M:%S"),
+                                     ev["type"], ev["detail"]),
+                             tags=(ev["type"],))
+
+    def _export(self):
+        if not self._events:
+            self._set_status("还没有可导出的记录, 先查询一个玩家。")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="导出玩家记录", defaultextension=".txt",
+            filetypes=[("文本文件", "*.txt")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self._summary_text + "\n\n")
+                for ev in self._events:
+                    f.write(f"{ev['dt'].strftime('%Y-%m-%d %H:%M:%S')}  "
+                            f"[{ev['type']}]  {ev['detail']}\n")
+            self._set_status(f"已导出到 {path}")
+        except Exception as e:
+            self._set_status(f"导出失败: {e}")
+
+    def _on_close(self):
+        self._closed = True
+        self.destroy()
+
+
+# ── 主题: 深色为基准色, 浅色靠颜色映射表整体换装 ──
+THEME_NAME = "dark"
+LIGHT_MAP = {
+    "#111314": "#eef1f5",   # 主区底
+    "#1c1f20": "#fdfefe",   # 侧边栏/卡片/控制台
+    "#1f2224": "#e3e8ee",   # 标签栏/搜索框
+    "#191b1d": "#f4f6f9",   # 弹窗底
+    "#222628": "#e8ecf1",   # 按钮
+    "#24282a": "#f0f4f8",   # 卡片悬停
+    "#333739": "#d5dbe2",   # 分隔线/边框
+    "#364c52": "#cde9f1",   # 标签选中
+    "#054754": "#c7e8f2",   # 导航选中/主按钮
+    "#0a5a6e": "#b5dfea",
+    "#04333d": "#9fd3e4",
+    "#94cad6": "#0e7c94",   # 强调色
+    "#e6e9ec": "#232b36",   # 主文字
+    "#f4f7f8": "#141a21",
+    "#ffffff": "#10151c",
+    "#eef1f4": "#1a212b",
+    "#d6dae0": "#2b333e",   # 控制台文字
+    "#c9d1d8": "#4a5563",   # 导航图标
+    "#acb5b8": "#68727e",   # 次要文字
+    "#98a2a6": "#76828e",
+    "#565e68": "#9aa5b1",   # 弱文字
+    "#6b7280": "#a3adb8",   # 禁用标题
+    "#3d444d": "#c3ccd5",   # 禁用圆点
+    "#1a1e24": "#e9edf2",   # 禁用按钮
+    "#2e3540": "#dbe2ea",
+    "#3d4654": "#c9d3dd",
+    "#ff9d97": "#c0392b",   # 危险/已停止
+    "#e08a84": "#d1605a",
+    "#7bc47f": "#2e9e4f",   # 运行中
+    "#f2c14e": "#d99a16",
+    "#7fb3d5": "#3d7fb8",
+    "#9a9a9a": "#6a737d",   # 控制台日志色
+    "#b98a1c": "#a8740a",
+    "#c0504d": "#b3261e",
+    "#5f8f5f": "#2e7d43",
+    "#7a90b8": "#3d6396",
+    "#8a7f5c": "#7a6a3c",
+    "#3a2326": "#f3d9d7",
+    "#2e2126": "#f6e3e1",
+}
+DARK_MAP = {v: k for k, v in LIGHT_MAP.items()}
+
+
+def _c(color):
+    """当前主题下该基准色应显示的颜色。"""
+    if THEME_NAME == "light":
+        return LIGHT_MAP.get(color.lower(), color)
+    return color
+
+
+def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
+    """在 Canvas 上画圆角矩形 (tkinter 没有现成的)。"""
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+           x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(pts, smooth=True, **kw)
+
+
+class NavItem(tk.Canvas):
+    """侧边栏导航项: 线条图标 + 小字标签, 选中时青色圆角底。"""
+
+    W, H = 80, 56
+
+    def __init__(self, parent, text, icon, command, selected=False):
+        super().__init__(parent, width=self.W, height=self.H,
+                         background=_c("#1c1f20"), highlightthickness=0,
+                         cursor="hand2")
+        self.text = text
+        self.icon = icon
+        self.command = command
+        self.selected = selected
+        self._hover = False
+        self._draw()
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", self._on_click)
+
+    def _set_hover(self, hover):
+        self._hover = hover
+        self._draw()
+
+    def _on_click(self, event):
+        if 0 <= event.x <= self.W and 0 <= event.y <= self.H and self.command:
+            self.command()
+
+    def set_text(self, text):
+        self.text = text
+        self._draw()
+
+    def _draw_icon(self, cx, cy, color):
+        w = 2
+        kind = self.icon
+        if kind == "home":
+            self.create_line(cx - 9, cy + 1, cx, cy - 9, cx + 9, cy + 1,
+                             fill=color, width=w, capstyle="round")
+            self.create_line(cx - 6, cy - 2, cx - 6, cy + 8, cx + 6, cy + 8,
+                             cx + 6, cy - 2, fill=color, width=w)
+        elif kind == "list":
+            for dy in (-7, 0, 7):
+                self.create_oval(cx - 10, cy + dy - 1, cx - 8, cy + dy + 1,
+                                 fill=color, outline="")
+                self.create_line(cx - 4, cy + dy, cx + 10, cy + dy,
+                                 fill=color, width=w, capstyle="round")
+        elif kind == "gear":
+            self.create_oval(cx - 5, cy - 5, cx + 5, cy + 5,
+                             outline=color, width=w)
+            for dx, dy in ((0, -10), (0, 10), (-10, 0), (10, 0),
+                           (-7, -7), (7, -7), (-7, 7), (7, 7)):
+                self.create_line(cx + dx * 0.75, cy + dy * 0.75,
+                                 cx + dx, cy + dy, fill=color, width=w,
+                                 capstyle="round")
+        elif kind == "sliders":
+            for dy, knob in ((-7, -3), (0, 4), (7, -5)):
+                self.create_line(cx - 10, cy + dy, cx + 10, cy + dy,
+                                 fill=color, width=w, capstyle="round")
+                self.create_oval(cx + knob - 3, cy + dy - 3,
+                                 cx + knob + 3, cy + dy + 3,
+                                 fill=_c("#1c1f20"), outline=color, width=w)
+        elif kind == "star":
+            pts = []
+            import math
+            for i in range(10):
+                r = 10 if i % 2 == 0 else 4.5
+                a = -math.pi / 2 + i * math.pi / 5
+                pts += [cx + r * math.cos(a), cy + r * math.sin(a)]
+            self.create_polygon(pts, outline=color, fill="", width=w)
+        elif kind == "ban":
+            self.create_oval(cx - 9, cy - 9, cx + 9, cy + 9,
+                             outline=color, width=w)
+            self.create_line(cx - 6, cy + 6, cx + 6, cy - 6,
+                             fill=color, width=w, capstyle="round")
+        elif kind == "archive":
+            self.create_rectangle(cx - 10, cy - 8, cx + 10, cy - 2,
+                                  outline=color, width=w)
+            self.create_line(cx - 8, cy - 2, cx - 8, cy + 9, cx + 8, cy + 9,
+                             cx + 8, cy - 2, fill=color, width=w)
+            self.create_line(cx - 3, cy + 3, cx + 3, cy + 3,
+                             fill=color, width=w, capstyle="round")
+        elif kind == "remote":
+            self.create_rectangle(cx - 6, cy - 10, cx + 6, cy + 10,
+                                  outline=color, width=w)
+            self.create_line(cx - 2, cy + 6, cx + 2, cy + 6,
+                             fill=color, width=w, capstyle="round")
+        elif kind == "theme":
+            self.create_oval(cx - 8, cy - 8, cx + 8, cy + 8,
+                             outline=color, width=w)
+            self.create_arc(cx - 8, cy - 8, cx + 8, cy + 8, start=90,
+                            extent=180, fill=color, outline="")
+        elif kind == "help":
+            self.create_oval(cx - 9, cy - 9, cx + 9, cy + 9,
+                             outline=color, width=w)
+            self.create_text(cx, cy + 1, text="?", fill=color,
+                             font=("Microsoft YaHei", 11, "bold"))
+
+    def _draw(self):
+        self.delete("all")
+        if self.selected:
+            _round_rect(self, 6, 4, self.W - 6, self.H - 4, 14, fill=_c("#054754"))
+            color = _c("#94cad6")
+            label = _c("#f4f7f8")
+        elif self._hover:
+            _round_rect(self, 6, 4, self.W - 6, self.H - 4, 14, fill=_c("#24282a"))
+            color = _c("#e6e9ec")
+            label = _c("#e6e9ec")
+        else:
+            color = _c("#c9d1d8")
+            label = _c("#acb5b8")
+        self._draw_icon(self.W // 2, 21, color)
+        self.create_text(self.W // 2, 45, text=self.text, fill=label,
+                         font=("Microsoft YaHei", 8))
+
+
+class CardButton(tk.Canvas):
+    """圆角卡片按钮: 左侧状态圆点 + 标题 + 说明, 右侧状态字。
+    悬停时卡片微微抬起并变亮, 按下压回。"""
+
+    def __init__(self, parent, title, subtitle, dot, command, enabled=True):
+        super().__init__(parent, height=84, background=_c("#111314"),
+                         highlightthickness=0,
+                         cursor="hand2" if enabled else "")
+        self.title = title
+        self.subtitle = subtitle
+        self.dot = dot
+        self.command = command
+        self.enabled = enabled
+        self.state_text = ""
+        self._lift = 0.0
+        self._hover = False
+        self._anim_id = None
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonPress-1>", lambda e: self.enabled and self._animate_to(1))
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _draw(self):
+        self.delete("all")
+        w = self.winfo_width()
+        if w < 60:
+            return
+        lift = self._lift
+        if not self.enabled:
+            bg, title_c, sub_c, dot_c = "#191b1d", "#6b7280", "#565e68", "#3d444d"
+        elif self._hover:
+            bg, title_c, sub_c, dot_c = "#24282a", "#ffffff", "#acb5b8", self.dot
+        else:
+            bg, title_c, sub_c, dot_c = "#1c1f20", "#eef1f4", "#98a2a6", self.dot
+        bg, title_c, sub_c, dot_c = _c(bg), _c(title_c), _c(sub_c), _c(dot_c)
+        _round_rect(self, 1, 3 - lift, w - 1, 81 - lift, 14, fill=bg)
+        cy = 42 - lift
+        self.create_oval(20, cy - 4, 28, cy + 4, fill=dot_c, outline="")
+        self.create_text(40, cy - 11, text=self.title, anchor="w", fill=title_c,
+                         font=("Microsoft YaHei", 12, "bold"))
+        self.create_text(40, cy + 13, text=self.subtitle, anchor="w", fill=sub_c,
+                         font=("Microsoft YaHei", 8))
+        if self.state_text:
+            self.create_text(w - 18, cy + 13, text=self.state_text, anchor="e",
+                             fill=sub_c, font=("Microsoft YaHei", 8))
+
+    def _animate_to(self, target):
+        if self._anim_id is not None:
+            self.after_cancel(self._anim_id)
+            self._anim_id = None
+        start, steps = self._lift, 6
+
+        def _step(i=1):
+            t = i / steps
+            self._lift = start + (target - start) * (1 - (1 - t) ** 2)
+            self._draw()
+            if i < steps:
+                self._anim_id = self.after(16, _step, i + 1)
+            else:
+                self._anim_id = None
+        _step()
+
+    def _set_hover(self, hover):
+        self._hover = hover
+        if self.enabled:
+            self._animate_to(3 if hover else 0)
+        else:
+            self._draw()
+
+    def _on_release(self, event):
+        if not self.enabled:
+            return
+        self._animate_to(3 if self._hover else 0)
+        if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= 84 \
+                and self.command:
+            self.command()
+
+    def set_enabled(self, enabled, state_text=None):
+        self.enabled = enabled
+        if state_text is not None:
+            self.state_text = state_text
+        self.config(cursor="hand2" if enabled else "")
+        if not enabled:
+            self._lift = 0.0
+        self._draw()
+
+
+
 class ServerLauncher:
     """主应用"""
 
     def __init__(self):
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} v{APP_VERSION}  —  by {APP_AUTHOR}")
-        self.root.geometry("880x620")
-        self.root.minsize(600, 400)
+        self._icon_tmp_path = None
+        try:
+            import base64 as _b64
+            import tempfile as _tempfile
+            # 写到系统临时目录, 不污染服务端目录; 关闭启动器时删除
+            ico_path = os.path.join(_tempfile.gettempdir(), "mc_launcher_icon.ico")
+            with open(ico_path, "wb") as _f:
+                _f.write(_b64.b64decode(_APP_ICON_ICO))
+            self._icon_tmp_path = ico_path
+            if sys.platform == "win32":
+                self.root.iconbitmap(ico_path)
+        except Exception:
+            pass
+        self.root.geometry("1180x700")
+        self.root.minsize(1000, 540)
 
         # 状态
         self.process = None
         self.running = False
         self.restarting = False
-        self._stdin_lock = threading.Lock()  # 所有往服务端写命令的地方共用一把锁, 防命令拼行
+        self._stdin_lock = threading.Lock()
+        self._backup_lock = threading.Lock()   # 同一时间只允许一个备份
+        self._save_done_event = threading.Event()   # 等服务端存档完成再打包  # 所有往服务端写命令的地方共用一把锁, 防命令拼行
         self._intentional_stop = False  # 用户主动停止/退出, 不触发自动重启
         self._restart_pending = False   # 已请求重启, 等进程真正退出后由监控线程拉起
         self._closing = False
@@ -1483,6 +2573,7 @@ class ServerLauncher:
         self.backup_history = deque(maxlen=20)
         self.web_server = None
         self._console_buffer = deque(maxlen=200)
+        self._console_entries = deque(maxlen=3000)   # (行, 等级), 供分类过滤重绘
         self._console_levels = deque(maxlen=200)
         self.start_time = None
         self.tps = 0.0
@@ -1490,6 +2581,7 @@ class ServerLauncher:
         self._mem_text = "--"
         self._tps_time = 0
         self._status_tick = 0
+        self._log_dialog = None
 
         # 样式
         self.style = ttk.Style()
@@ -1497,10 +2589,18 @@ class ServerLauncher:
             self.style.theme_use("clam")
         except Exception:
             pass  # 用系统默认主题
+        self._setup_styles()
         self._setup_tags()
 
         self._build_ui()
-        self._apply_config_to_server_properties()
+        self._apply_titlebar_color()
+        self.root.bind_all("<Map>", self._on_any_map, add="+")
+        if self.config.get("theme", "dark") == "light":
+            self._apply_theme("light", save=False)
+        try:
+            self._apply_config_to_server_properties()
+        except Exception as e:
+            self.log(f"[警告] 同步 server.properties 失败: {e}", "warn")
         self._poll_queue()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         if getattr(self, "_first_run", False):
@@ -1526,6 +2626,17 @@ class ServerLauncher:
                     cfg = json.load(f)
                 for k, v in DEFAULT_CONFIG.items():
                     cfg.setdefault(k, v)
+                    # 手改配置把数字写成字符串之类, 按默认值类型纠正, 防各处抛异常
+                    try:
+                        if isinstance(v, bool):
+                            cfg[k] = bool(cfg[k]) if not isinstance(cfg[k], str) \
+                                else cfg[k].lower() == "true"
+                        elif isinstance(v, int):
+                            cfg[k] = int(cfg[k])
+                        elif isinstance(v, str):
+                            cfg[k] = str(cfg[k])
+                    except Exception:
+                        cfg[k] = v
                 return cfg
             except Exception as e:
                 # 配置损坏: 先备份坏文件再用默认值, 不静默丢配置
@@ -1574,8 +2685,30 @@ class ServerLauncher:
         lines = []
         seen = set()
         if os.path.isfile(props_path):
-            with open(props_path, "r", encoding="utf-8", errors="replace") as f:
+            # latin-1 一一映射字节, 读进来再写出去不会破坏原有编码 (GBK 注释等)
+            with open(props_path, "r", encoding="latin-1") as f:
                 lines = f.read().splitlines()
+        existing = {}
+        for line in lines:
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, v = s.split("=", 1)
+                existing[k.strip()] = v.strip()
+        # 1.13 之前 difficulty/gamemode 是数字 (0-3); 原文件是数字就按数字写,
+        # 写字符串老服务端不认会回落默认值
+        _diff_num = {"peaceful": "0", "easy": "1", "normal": "2", "hard": "3"}
+        _gm_num = {"survival": "0", "creative": "1", "adventure": "2", "spectator": "3"}
+        if existing.get("difficulty", "").isdigit():
+            target["difficulty"] = _diff_num.get(str(target["difficulty"]).lower(),
+                                                 existing["difficulty"])
+        if existing.get("gamemode", "").isdigit():
+            target["gamemode"] = _gm_num.get(str(target["gamemode"]).lower(),
+                                             existing["gamemode"])
+        # MOTD 含非 ASCII 时转 unicode 转义, 新老版本都正确显示
+        motd = str(target.get("motd", ""))
+        if any(ord(ch) > 127 for ch in motd):
+            target["motd"] = "".join(
+                ch if ord(ch) < 128 else f"\\u{ord(ch):04x}" for ch in motd)
         out = []
         for line in lines:
             stripped = line.strip()
@@ -1593,8 +2726,11 @@ class ServerLauncher:
         for key, val in target.items():
             if key not in seen:
                 out.append(f"{key}={val}")
-        with open(props_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
+        new_text = "\n".join(out) + "\n"
+        old_text = "\n".join(lines) + "\n" if lines else None
+        if new_text != old_text:
+            with open(props_path, "w", encoding="latin-1", errors="replace") as f:
+                f.write(new_text)
 
     # ──── UI 构建 ────
     def _setup_tags(self):
@@ -1607,94 +2743,362 @@ class ServerLauncher:
             "command": "#8a7f5c",
         }
 
+    def _setup_styles(self):
+        """深色现代风: 近黑底 + 深灰卡片 + 青色点缀, 圆角靠 Canvas 组件实现。"""
+        ink, muted, border = _c("#e6e9ec"), _c("#acb5b8"), _c("#333739")
+        bg, panel, field = _c("#191b1d"), _c("#1c1f20"), _c("#111314")
+        base_font = ("Microsoft YaHei", 9)
+        s = self.style
+        s.configure(".", background=bg, foreground=ink, font=base_font,
+                    bordercolor=border, focuscolor=bg)
+        s.configure("TFrame", background=bg)
+        s.configure("White.TFrame", background=panel)
+        s.configure("TLabel", background=bg, foreground=ink)
+        s.configure("White.TLabel", background=panel, foreground=ink)
+        s.configure("Muted.TLabel", background=bg, foreground=muted)
+        s.configure("TButton", background=_c("#222628"), foreground=ink,
+                    bordercolor=border, relief="flat", padding=(10, 5),
+                    focusthickness=0)
+        s.map("TButton",
+              background=[("pressed", _c("#2e3540")), ("active", _c("#333739")),
+                          ("disabled", _c("#1a1e24"))],
+              foreground=[("disabled", _c("#565e68"))])
+        s.configure("Primary.TButton", background=_c("#054754"), foreground=_c("#94cad6"),
+                    bordercolor=_c("#054754"), relief="flat", padding=(12, 5),
+                    focusthickness=0)
+        s.map("Primary.TButton",
+              background=[("pressed", _c("#04333d")), ("active", _c("#0a5a6e")),
+                          ("disabled", _c("#1a1e24"))],
+              foreground=[("disabled", _c("#565e68"))])
+        s.configure("Danger.TButton", background=_c("#222628"), foreground=_c("#ff9d97"),
+                    bordercolor=border, relief="flat", padding=(10, 5),
+                    focusthickness=0)
+        s.map("Danger.TButton",
+              background=[("pressed", _c("#3a2326")), ("active", _c("#2e2126")),
+                          ("disabled", _c("#1a1e24"))],
+              foreground=[("disabled", _c("#565e68"))])
+        s.configure("TEntry", fieldbackground=field, foreground=ink,
+                    bordercolor=border, padding=5, insertcolor=ink)
+        s.configure("TSpinbox", fieldbackground=_c("#111314"),
+                    foreground=_c("#e6e9ec"), bordercolor=_c("#333739"),
+                    padding=5, arrowcolor=_c("#acb5b8"), insertcolor=_c("#e6e9ec"))
+        s.map("TSpinbox", fieldbackground=[("disabled", _c("#191b1d"))],
+              foreground=[("disabled", _c("#565e68"))])
+        s.configure("TCombobox", fieldbackground=field, foreground=ink,
+                    bordercolor=border, padding=4, arrowcolor=muted)
+        s.map("TCombobox", fieldbackground=[("readonly", field)],
+              foreground=[("readonly", ink)])
+        s.configure("TCheckbutton", background=bg, foreground=ink,
+                    focusthickness=0, indicatorbackground=field,
+                    indicatorforeground=_c("#94cad6"))
+        s.map("TCheckbutton", background=[("active", bg)])
+        s.configure("TRadiobutton", background=bg, foreground=ink,
+                    focusthickness=0, indicatorbackground=field,
+                    indicatorforeground=_c("#94cad6"))
+        s.map("TRadiobutton", background=[("active", bg)])
+        s.configure("Treeview", background=panel, fieldbackground=panel,
+                    foreground=ink, rowheight=23, bordercolor=border,
+                    relief="flat")
+        s.configure("Treeview.Heading", background=_c("#222628"), foreground=muted,
+                    relief="flat", padding=(6, 4), font=base_font)
+        s.map("Treeview", background=[("selected", _c("#054754"))],
+              foreground=[("selected", _c("#f4f7f8"))])
+        s.map("Treeview.Heading", background=[("active", _c("#333739"))])
+        s.configure("TSeparator", background=border)
+        for orient in ("Vertical", "Horizontal"):
+            s.configure(f"{orient}.TScrollbar", background=_c("#2e3540"),
+                        troughcolor=bg, bordercolor=bg, arrowcolor=muted,
+                        relief="flat")
+            s.map(f"{orient}.TScrollbar", background=[("active", _c("#3d4654"))])
+        self.root.configure(background=_c("#111314"))
+        self.root.option_add("*Toplevel.background", _c("#191b1d"))
+        s.configure("TLabelframe", background=_c("#191b1d"),
+                    bordercolor=_c("#333739"), relief="solid", borderwidth=1)
+        s.configure("TLabelframe.Label", background=_c("#191b1d"),
+                    foreground=_c("#acb5b8"))
+        s.configure("TScale", background=_c("#191b1d"),
+                    troughcolor=_c("#111314"))
+        # 下拉列表等弹出部分
+        self.root.option_add("*TCombobox*Listbox.background", panel)
+        self.root.option_add("*TCombobox*Listbox.foreground", ink)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", _c("#054754"))
+        self.root.option_add("*TCombobox*Listbox.selectForeground", _c("#f4f7f8"))
+
     def _build_ui(self):
-        # 工具栏
-        toolbar = ttk.Frame(self.root)
-        toolbar.pack(fill="x", padx=6, pady=(6, 0))
+        # ── 左侧边栏: 图标 + 导航 ──
+        sidebar = tk.Frame(self.root, background="#1c1f20", width=96)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        tk.Frame(sidebar, background="#1c1f20", height=14).pack()
+        nav_items = [
+            ("控制台", "home", None, True),
+            ("日志", "list", self._open_player_log, False),
+            ("设置", "gear", self._open_settings, False),
+            ("属性", "sliders", self._open_properties, False),
+            ("OP", "star", self._open_ops, False),
+            ("封禁", "ban", self._open_bans, False),
+            ("备份", "archive", self._do_backup, False),
+            ("远程", "remote", self._open_web_remote, False),
+            ("说明", "help", self._open_help, False),
+        ]
+        self._nav_items = []
+        for text, icon, command, selected in nav_items:
+            item = NavItem(sidebar, text, icon, command, selected)
+            item.pack(pady=2)
+            self._nav_items.append(item)
+        self.theme_nav = NavItem(
+            sidebar, "浅色" if self.config.get("theme", "dark") == "dark" else "深色",
+            "theme", self._toggle_theme)
+        self.theme_nav.pack(side="bottom", pady=(2, 6))
+        tk.Label(sidebar, text=f"v{APP_VERSION}", background="#1c1f20",
+                 foreground="#565e68",
+                 font=("Microsoft YaHei", 8)).pack(side="bottom", pady=10)
 
-        left = ttk.Frame(toolbar)
-        left.pack(side="left")
-        ttk.Button(left, text="设置", command=self._open_settings).pack(side="left", padx=2)
-        ttk.Button(left, text="属性", command=self._open_properties).pack(side="left", padx=2)
-        ttk.Button(left, text="备份", command=self._do_backup).pack(side="left", padx=2)
-        ttk.Separator(left, orient="vertical").pack(side="left", padx=8, fill="y")
+        # ── 右侧主区 ──
+        main = tk.Frame(self.root, background="#111314")
+        main.pack(side="left", fill="both", expand=True)
 
-        # 控制按钮
-        self.start_btn = ttk.Button(left, text="启动", command=self._start_server)
-        self.start_btn.pack(side="left", padx=2)
-        self.stop_btn = ttk.Button(left, text="停止", command=self._stop_server, state="disabled")
-        self.stop_btn.pack(side="left", padx=2)
-        self.restart_btn = ttk.Button(left, text="重启", command=self._restart_server, state="disabled")
-        self.restart_btn.pack(side="left", padx=2)
-        ttk.Button(left, text="强制结束", command=self._force_kill).pack(side="left", padx=2)
-        ttk.Separator(left, orient="vertical").pack(side="left", padx=8, fill="y")
-
-        ttk.Button(left, text="打开目录", command=lambda: self._open_dir()).pack(side="left", padx=2)
-        ttk.Button(left, text="OP", command=self._open_ops).pack(side="left", padx=2)
-        ttk.Button(left, text="封禁", command=self._open_bans).pack(side="left", padx=2)
-        ttk.Button(left, text="远程", command=self._open_web_remote).pack(side="left", padx=2)
-        ttk.Button(left, text="使用说明", command=self._open_help).pack(side="left", padx=2)
-
-        right = ttk.Frame(toolbar)
-        right.pack(side="right")
-        self.status_dot = tk.Canvas(right, width=16, height=16, highlightthickness=0)
-        self.status_dot.pack(side="left", padx=4)
-        self._draw_dot("red")
-        self.status_label = ttk.Label(right, text="已停止", font=("", 10, "bold"))
+        # 顶栏: 标题 + 状态
+        header = tk.Frame(main, background="#111314")
+        header.pack(fill="x", padx=20, pady=(18, 4))
+        title_box = tk.Frame(header, background="#111314")
+        title_box.pack(side="left")
+        tk.Label(title_box, text="服务器控制台", background="#111314",
+                 foreground="#ffffff",
+                 font=("Microsoft YaHei", 16, "bold")).pack(anchor="w")
+        self.jar_label = tk.Label(
+            title_box,
+            text=f"{self.config.get('server_jar', '')} · 端口 {self.config.get('port', 25565)}",
+            background="#111314", foreground="#98a2a6",
+            font=("Microsoft YaHei", 9))
+        self.jar_label.pack(anchor="w", pady=(2, 0))
+        status_box = tk.Frame(header, background="#111314")
+        status_box.pack(side="right", pady=8)
+        self.status_dot = tk.Canvas(status_box, width=12, height=12,
+                                    highlightthickness=0, background="#111314")
+        self.status_dot.pack(side="left", padx=(0, 7))
+        self._draw_dot(_c("#ff9d97"))
+        self.status_label = tk.Label(status_box, text="已停止",
+                                     background="#111314", foreground="#ff9d97",
+                                     font=("Microsoft YaHei", 11, "bold"))
         self.status_label.pack(side="left")
 
-        # 控制台
-        console_frame = ttk.Frame(self.root)
-        console_frame.pack(fill="both", expand=True, padx=6, pady=4)
+        # 服务器控制卡片
+        cards = tk.Frame(main, background="#111314")
+        cards.pack(fill="x", padx=16, pady=(10, 2))
+        for col in range(4):
+            cards.columnconfigure(col, weight=1, uniform="cards")
+        self.start_btn = CardButton(cards, "启动", "启动服务器", "#7bc47f",
+                                    self._start_server)
+        self.start_btn.grid(row=0, column=0, sticky="ew", padx=4)
+        self.stop_btn = CardButton(cards, "停止", "保存并关闭", "#f2c14e",
+                                   self._stop_server, enabled=False)
+        self.stop_btn.grid(row=0, column=1, sticky="ew", padx=4)
+        self.restart_btn = CardButton(cards, "重启", "停止后自动启动", "#7fb3d5",
+                                      self._restart_server, enabled=False)
+        self.restart_btn.grid(row=0, column=2, sticky="ew", padx=4)
+        self.kill_btn = CardButton(cards, "强制结束", "卡死时才用", "#e08a84",
+                                   self._force_kill)
+        self.kill_btn.grid(row=0, column=3, sticky="ew", padx=4)
 
-        self.console = tk.Text(console_frame, bg="#1b1b1b", fg="#d0d0d0",
-                               insertbackground="white", font=("Consolas", 10),
-                               wrap="none", state="disabled", relief="flat",
-                               borderwidth=0, padx=8, pady=8)
-        self.console.pack(fill="both", expand=True)
+        # 状态栏 + 命令栏先从底部占位, 控制台最后吃剩余空间
+        status_bar = tk.Frame(main, background="#111314")
+        status_bar.pack(side="bottom", fill="x", padx=20, pady=(8, 12))
+        self.mem_label = tk.Label(status_bar, text="内存: --",
+                                  background="#111314", foreground="#98a2a6",
+                                  font=("Microsoft YaHei", 9))
+        self.mem_label.pack(side="left")
+        tk.Label(status_bar, text="·", background="#111314",
+                 foreground="#565e68").pack(side="left", padx=8)
+        self.player_label = tk.Label(status_bar, text="玩家: 0/0",
+                                     background="#111314", foreground="#98a2a6",
+                                     font=("Microsoft YaHei", 9))
+        self.player_label.pack(side="left")
+        self.port_label = tk.Label(
+            status_bar, text=f"端口: {self.config.get('port', 25565)}",
+            background="#111314", foreground="#98a2a6",
+            font=("Microsoft YaHei", 9))
+        self.port_label.pack(side="right")
 
-        # 垂直滚动条
-        v_scroll = ttk.Scrollbar(console_frame, command=self.console.yview)
-        v_scroll.pack(side="right", fill="y")
-        # 水平滚动条
-        h_scroll = ttk.Scrollbar(console_frame, orient="horizontal", command=self.console.xview)
-        h_scroll.pack(side="bottom", fill="x")
-        self.console.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
-
-        # 颜色标签
-        for tag, color in self.log_colors.items():
-            self.console.tag_config(tag, foreground=color)
-
-        # 命令输入
-        cmd_frame = ttk.Frame(self.root)
-        cmd_frame.pack(fill="x", padx=6, pady=(0, 2))
-
-        ttk.Label(cmd_frame, text=">", font=("Consolas", 11)).pack(side="left")
-        self.cmd_entry = ttk.Entry(cmd_frame, font=("Consolas", 11))
-        self.cmd_entry.pack(side="left", fill="x", expand=True, padx=4)
+        cmd_frame = tk.Frame(main, background="#1c1f20")
+        cmd_frame.pack(side="bottom", fill="x", padx=20, pady=(10, 0))
+        tk.Label(cmd_frame, text=">", background="#1c1f20", foreground="#94cad6",
+                 font=("Consolas", 11, "bold")).pack(side="left", padx=(12, 0))
+        self.cmd_entry = tk.Entry(cmd_frame, font=("Consolas", 11),
+                                  background="#1c1f20", foreground="#e6e9ec",
+                                  insertbackground="#e6e9ec", relief="flat",
+                                  borderwidth=0, highlightthickness=0)
+        self.cmd_entry.pack(side="left", fill="x", expand=True, padx=8, pady=9)
         self.cmd_entry.bind("<Return>", self._send_command)
-        ttk.Button(cmd_frame, text="发送", command=self._send_command).pack(side="left")
+        ttk.Button(cmd_frame, text="发送", style="Primary.TButton", width=6,
+                   command=self._send_command).pack(side="left", padx=(0, 6), pady=5)
 
-        # 状态栏
-        status_bar = ttk.Frame(self.root)
-        status_bar.pack(fill="x", padx=6, pady=(0, 4))
+        # 控制台分类标签 + 搜索
+        filter_row = tk.Frame(main, background="#111314")
+        filter_row.pack(fill="x", padx=20, pady=(12, 0))
+        tab_bar = tk.Frame(filter_row, background="#1f2224")
+        tab_bar.pack(side="left")
+        self._console_filter = "all"
+        self._filter_tabs = {}
+        for key, label in (("all", "全部"), ("info", "信息"), ("warn", "警告"),
+                           ("error", "错误"), ("player", "玩家")):
+            tab = tk.Frame(tab_bar, background="#1f2224", cursor="hand2")
+            tab.pack(side="left", padx=2, pady=3)
+            text_lbl = tk.Label(tab, text=label, background="#1f2224",
+                                foreground="#acb5b8",
+                                font=("Microsoft YaHei", 9), padx=14, pady=4)
+            text_lbl.pack()
+            indicator = tk.Frame(tab, background="#1f2224", height=2)
+            indicator.pack(fill="x", padx=10)
+            self._filter_tabs[key] = (tab, text_lbl, indicator)
+            for widget in (tab, text_lbl):
+                widget.bind("<ButtonRelease-1>",
+                            lambda e, k=key: self._set_console_filter(k))
+        self._refresh_filter_tabs()
 
-        self.mem_label = ttk.Label(status_bar, text="内存: --")
-        self.mem_label.pack(side="left", padx=8)
-        ttk.Separator(status_bar, orient="vertical").pack(side="left", fill="y", padx=4)
-        self.player_label = ttk.Label(status_bar, text="玩家: 0/0")
-        self.player_label.pack(side="left", padx=8)
-        ttk.Separator(status_bar, orient="vertical").pack(side="left", fill="y", padx=4)
-        self.port_label = ttk.Label(status_bar, text=f"端口: {self.config.get('port', 25565)}")
-        self.port_label.pack(side="left", padx=8)
+        search_box = tk.Frame(filter_row, background="#1f2224")
+        search_box.pack(side="right")
+        tk.Label(search_box, text="⌕", background="#1f2224",
+                 foreground="#acb5b8",
+                 font=("Microsoft YaHei", 11)).pack(side="left", padx=(10, 2))
+        self.search_entry = tk.Entry(search_box, width=18,
+                                     font=("Microsoft YaHei", 9),
+                                     background="#1f2224", foreground="#e6e9ec",
+                                     insertbackground="#e6e9ec", relief="flat",
+                                     borderwidth=0, highlightthickness=0)
+        self.search_entry.pack(side="left", padx=(0, 10), pady=6)
+        self.search_entry.bind("<Return>", lambda e: self._search_console())
+
+        # 控制台
+        console_border = tk.Frame(main, background="#333739")
+        console_border.pack(fill="both", expand=True, padx=20, pady=(10, 0))
+        console_frame = tk.Frame(console_border, background="#1c1f20")
+        console_frame.pack(fill="both", expand=True, padx=1, pady=1)
+        self.console = tk.Text(console_frame, bg="#1c1f20", fg="#d6dae0",
+                               insertbackground="#ffffff",
+                               selectbackground="#054754",
+                               font=("Consolas", 10),
+                               wrap="none", state="disabled", relief="flat",
+                               borderwidth=0, highlightthickness=0,
+                               padx=12, pady=10, spacing3=2)
+        self.console.grid(row=0, column=0, sticky="nsew")
+        v_scroll = ttk.Scrollbar(console_frame, command=self.console.yview)
+        v_scroll.grid(row=0, column=1, sticky="ns")
+        h_scroll = ttk.Scrollbar(console_frame, orient="horizontal",
+                                 command=self.console.xview)
+        h_scroll.grid(row=1, column=0, sticky="ew")
+        console_frame.rowconfigure(0, weight=1)
+        console_frame.columnconfigure(0, weight=1)
+        self.console.configure(yscrollcommand=v_scroll.set,
+                               xscrollcommand=h_scroll.set)
+        for tag, color in self.log_colors.items():
+            self.console.tag_config(tag, foreground=_c(color))
+
+    # ──── 主题切换 ────
+    def _apply_titlebar_color(self):
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            color = "#111314" if THEME_NAME == "dark" else "#eef1f5"
+            r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            value = ctypes.c_int((b << 16) | (g << 8) | r)
+            # DWMWA_CAPTION_COLOR = 35, Win11 才支持
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 35, ctypes.byref(value), ctypes.sizeof(value))
+        except Exception:
+            pass
+
+    def _toggle_theme(self):
+        self._apply_theme("light" if THEME_NAME == "dark" else "dark")
+
+    def _apply_theme(self, name, save=True):
+        global THEME_NAME
+        if name == THEME_NAME:
+            return
+        THEME_NAME = name
+        self._apply_titlebar_color()
+        mapping = LIGHT_MAP if name == "light" else DARK_MAP
+        self._setup_styles()
+        self._theme_walk(self.root, mapping)
+        for item in getattr(self, "_nav_items", []):
+            item.config(background=_c("#1c1f20"))
+            item._draw()
+        if getattr(self, "theme_nav", None) is not None:
+            self.theme_nav.config(background=_c("#1c1f20"))
+            self.theme_nav.set_text("浅色" if name == "dark" else "深色")
+        for btn in (self.start_btn, self.stop_btn, self.restart_btn,
+                    self.kill_btn):
+            btn.config(background=_c("#111314"))
+            btn._draw()
+        for tag, color in self.log_colors.items():
+            self.console.tag_config(tag, foreground=_c(color))
+        self._refresh_filter_tabs()
+        self._set_ui_state(getattr(self, "_ui_state", "stopped"))
+        for child in self.root.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                child._themed_light = name == "light"
+        if save:
+            self.config["theme"] = name
+            self._save_config()
+
+    def _theme_walk(self, widget, mapping):
+        """递归把控件的深/浅色互换 (ttk 控件由样式负责, 这里跳过)。"""
+        opts = ("background", "foreground", "insertbackground",
+                "selectbackground", "selectforeground", "highlightbackground",
+                "highlightcolor", "activebackground", "activeforeground",
+                "disabledforeground", "readonlybackground")
+        for opt in opts:
+            try:
+                value = str(widget.cget(opt)).lower()
+            except Exception:
+                continue
+            if value in mapping:
+                try:
+                    widget.config(**{opt: mapping[value]})
+                except Exception:
+                    pass
+        if isinstance(widget, tk.Canvas):
+            for item in widget.find_all():
+                for opt in ("fill", "outline"):
+                    try:
+                        value = str(widget.itemcget(item, opt)).lower()
+                    except Exception:
+                        continue
+                    if value in mapping:
+                        widget.itemconfig(item, **{opt: mapping[value]})
+        if isinstance(widget, tk.Text):
+            for tag in widget.tag_names():
+                for opt in ("foreground", "background"):
+                    try:
+                        value = str(widget.tag_cget(tag, opt)).lower()
+                    except Exception:
+                        continue
+                    if value in mapping:
+                        widget.tag_config(tag, **{opt: mapping[value]})
+        for child in widget.winfo_children():
+            self._theme_walk(child, mapping)
+
+    def _on_any_map(self, event):
+        # 浅色模式下新打开的弹窗: 出现时整体换装
+        widget = event.widget
+        if THEME_NAME == "light" and isinstance(widget, tk.Toplevel) \
+                and not getattr(widget, "_themed_light", False):
+            widget._themed_light = True
+            self._theme_walk(widget, LIGHT_MAP)
 
     def _draw_dot(self, color):
         self.status_dot.delete("all")
-        r = 6
-        self.status_dot.create_oval(2, 2, 14, 14, fill=color, outline="")
+        self.status_dot.create_oval(1, 1, 11, 11, fill=color, outline="")
 
     # ──── 日志 ────
     def log(self, text, level="info"):
+        # 服务端刷屏时 (如 1.8 save-all flush 那种) 不能让队列无限涨把启动器拖死:
+        # 超过上限直接丢弃并计数, 界面恢复后补一行说明。服务端自己的日志文件不受影响。
+        if self.output_queue.qsize() > 30000:
+            self._dropped_logs = getattr(self, "_dropped_logs", 0) + 1
+            return
         self.output_queue.put((text, level))
 
     MAX_CONSOLE_LINES = 5000
@@ -1705,7 +3109,9 @@ class ServerLauncher:
         for text, level in entries:
             ts = datetime.now().strftime("%H:%M:%S")
             line = f"[{ts}] {text}"
-            self.console.insert("end", line + "\n", level)
+            self._console_entries.append((line, level))
+            if self._level_matches(level):
+                self.console.insert("end", line + "\n", level)
             self._console_buffer.append(line)
             self._console_levels.append(level)
         # 限制行数，删除旧内容
@@ -1716,16 +3122,69 @@ class ServerLauncher:
         self.console.see("end")
         self.console.configure(state="disabled")
 
+    def _level_matches(self, level):
+        f = getattr(self, "_console_filter", "all")
+        if f == "all":
+            return True
+        if f == "info":
+            return level in ("info", "success", "command")
+        return level == f
+
+    def _refresh_filter_tabs(self):
+        for key, (tab, text_lbl, indicator) in self._filter_tabs.items():
+            selected = key == self._console_filter
+            bg = _c("#364c52") if selected else _c("#1f2224")
+            tab.config(background=bg)
+            text_lbl.config(background=bg,
+                            foreground=_c("#f4f7f8") if selected else _c("#acb5b8"))
+            indicator.config(background=_c("#94cad6") if selected else bg)
+
+    def _set_console_filter(self, key):
+        self._console_filter = key
+        self._refresh_filter_tabs()
+        self.console.configure(state="normal")
+        self.console.delete("1.0", "end")
+        for line, level in self._console_entries:
+            if self._level_matches(level):
+                self.console.insert("end", line + "\n", level)
+        self.console.see("end")
+        self.console.configure(state="disabled")
+
+    def _search_console(self):
+        query = self.search_entry.get().strip()
+        self.console.tag_remove("search", "1.0", "end")
+        if not query:
+            return
+        self.console.tag_config("search", background=_c("#054754"),
+                                foreground=_c("#f4f7f8"))
+        start, first = "1.0", None
+        while True:
+            pos = self.console.search(query, start, stopindex="end",
+                                      nocase=True)
+            if not pos:
+                break
+            end = f"{pos}+{len(query)}c"
+            self.console.tag_add("search", pos, end)
+            if first is None:
+                first = pos
+            start = end
+        if first:
+            self.console.see(first)
+
     def _poll_queue(self):
         entries = []
         try:
-            while True:
+            while len(entries) < 1500:   # 每轮限量, 刷屏时界面保持响应
                 entries.append(self.output_queue.get_nowait())
         except queue.Empty:
             pass
+        dropped = getattr(self, "_dropped_logs", 0)
+        if dropped and self.output_queue.qsize() < 5000:
+            entries.append((f"[启动器] 日志刷屏过快, 已省略 {dropped} 行显示 "
+                            f"(服务端日志文件完整)", "warn"))
+            self._dropped_logs = 0
         if entries:
             self._write_log_batch(entries)
-            self.root.update_idletasks()
         self.root.after(100, self._poll_queue)
 
     # ──── 对话框 ────
@@ -1783,6 +3242,7 @@ class ServerLauncher:
             "启动 / 停止 / 重启: 启停服务器; 停止会等存档完成, 强制结束只在卡死时用。\n"
             "打开目录: 打开服务端文件夹。\n"
             "OP / 封禁: 管理管理员和封禁名单, 服务器运行时改动可能要重启才生效。\n"
+            "日志: 按玩家名或 UUID 查上下线时间和玩家动态 (聊天、指令、成就、死亡), 数据来自 logs 文件夹, 服务器不开也能查。\n"
             "远程: 手机网页控制台, 用令牌登录。令牌相当于钥匙, 不要把带令牌的链接发给别人; "
             "用内网穿透暴露到公网时, 建议在穿透服务上再加一层验证。\n\n"
             "下方输入框可以直接发服务器命令, 回车发送。"
@@ -1797,19 +3257,62 @@ class ServerLauncher:
             self._save_config()
             self.log("设置已保存", "success")
             self.port_label.config(text=f"端口: {self.config.get('port', 25565)}")
+            self.jar_label.config(
+                text=f"{self.config.get('server_jar', '')} · 端口 {self.config.get('port', 25565)}")
 
     def _open_properties(self):
         if self.running:
             if not messagebox.askyesno("服务器正在运行", "服务器属性要重启后才生效, 运行中修改也可能被服务端覆盖。仍要编辑吗?"):
                 return
-        dlg = PropertiesDialog(self.root, self.config)
+        props_cfg = dict(self.config)
+        try:
+            _pp = self._server_path("server.properties")
+            if os.path.isfile(_pp):
+                _rev = {"server-port": ("port", int), "max-players": ("max_players", int),
+                        "view-distance": ("view_distance", int),
+                        "online-mode": ("online_mode", lambda v: v == "true"),
+                        "white-list": ("whitelist", lambda v: v == "true"),
+                        "allow-flight": ("allow_flight", lambda v: v == "true"),
+                        "difficulty": ("difficulty", str), "gamemode": ("gamemode", str),
+                        "motd": ("motd", str)}
+                _diff_s = {"0": "peaceful", "1": "easy", "2": "normal", "3": "hard"}
+                _gm_s = {"0": "survival", "1": "creative", "2": "adventure", "3": "spectator"}
+                with open(_pp, "r", encoding="latin-1") as _f:
+                    for _ln in _f:
+                        _s = _ln.strip()
+                        if _s and not _s.startswith("#") and "=" in _s:
+                            _k, _v = _s.split("=", 1)
+                            _k, _v = _k.strip(), _v.strip()
+                            if _k in _rev:
+                                _ck, _conv = _rev[_k]
+                                try:
+                                    _val = _conv(_v)
+                                except Exception:
+                                    continue
+                                if _ck == "difficulty":
+                                    _val = _diff_s.get(_val, _val)
+                                if _ck == "gamemode":
+                                    _val = _gm_s.get(_val, _val)
+                                props_cfg[_ck] = _val
+        except Exception:
+            pass
+        dlg = PropertiesDialog(self.root, props_cfg)
         self.root.wait_window(dlg)
+        if dlg.result and dlg.result.get("online_mode") != props_cfg.get("online_mode"):
+            if not messagebox.askyesno(
+                    "正版验证变更",
+                    "切换正版验证 (online-mode) 会改变玩家 UUID 体系: "
+                    "已有玩家的背包/位置数据可能对不上, OP 名单也可能失效。\n"
+                    "确定要改吗?"):
+                return
         if dlg.result:
             self.config.update(dlg.result)
             self._save_config()
             self._apply_config_to_server_properties(overwrite=True)
             self.log("服务器属性已更新并写入 server.properties", "success")
             self.port_label.config(text=f"端口: {self.config.get('port', 25565)}")
+            self.jar_label.config(
+                text=f"{self.config.get('server_jar', '')} · 端口 {self.config.get('port', 25565)}")
 
     def _apply_web_remote(self):
         """根据配置启用/停用 Web 远程控制"""
@@ -1829,8 +3332,12 @@ class ServerLauncher:
             def _start():
                 try:
                     self.web_server.start()
-                    ssl_status = "HTTPS" if self.web_server.has_ssl() else "HTTP"
-                    self.log(f"Web 远程已启用 ({ssl_status}): {self.web_server.get_url()} (令牌在 [远程] 窗口里查看, 不要把带令牌的链接发给别人)", "success")
+                    if self.web_server.has_ssl():
+                        self.log(f"Web 远程已启用 (HTTPS): {self.web_server.get_url()} (令牌在 [远程] 窗口里查看, 不要把带令牌的链接发给别人)", "success")
+                    else:
+                        self.log("[警告] Web 远程未能启用 HTTPS, 现在是明文 HTTP: "
+                                 "令牌和命令在网络上裸奔, 不要通过内网穿透暴露到公网!", "error")
+                        self.log(f"Web 远程已启用 (HTTP): {self.web_server.get_url()}", "warn")
                 except Exception as e:
                     self.log(f"Web 远程启动失败: {e} (端口 {port} 可能被占用)", "error")
                     self.web_server = None
@@ -1847,6 +3354,19 @@ class ServerLauncher:
         dlg = BannedDialog(self.root, server_dir)
         dlg.server_running = self.running
         self.root.wait_window(dlg)
+
+    def _open_player_log(self):
+        if self._log_dialog is not None:
+            try:
+                self._log_dialog.lift()
+                self._log_dialog.focus_set()
+                return
+            except Exception:
+                self._log_dialog = None
+        dlg = PlayerLogDialog(self.root, self._server_path(), self.running)
+        self._log_dialog = dlg
+        dlg.bind("<Destroy>", lambda e: setattr(self, "_log_dialog", None)
+                 if e.widget is dlg else None)
 
     def _open_web_remote(self):
         dlg = WebRemoteDialog(self.root, self)
@@ -1895,6 +3415,8 @@ class ServerLauncher:
             major = int(m.group(1))
             if major == 1 and m.group(2):
                 major = int(m.group(2))  # 1.8 -> 8
+            self._java_is_openj9 = "openj9" in text_out.lower()
+            self._java_major = major
             self.log(f"Java 版本: {major} ({text_out.splitlines()[0] if text_out.splitlines() else ''})", "info")
             if major < 17:
                 self.log("[提示] Java 版本低于 17: 1.18+ 服务端需要 17, 1.20.5+ 需要 21, 版本不对会启动失败。", "warn")
@@ -1939,7 +3461,10 @@ class ServerLauncher:
         if not proc or not proc.stdin:
             return False
         try:
-            data = (text if text.endswith("\n") else text + "\n").encode("utf-8", errors="replace")
+            _enc = "utf-8"
+            if sys.platform == "win32" and getattr(self, "_java_major", 21) < 21:
+                _enc = locale.getpreferredencoding(False) or "gbk"
+            data = (text if text.endswith("\n") else text + "\n").encode(_enc, errors="replace")
             with self._stdin_lock:
                 proc.stdin.write(data)
                 proc.stdin.flush()
@@ -1951,6 +3476,11 @@ class ServerLauncher:
     def _start_server(self):
         if self.running:
             return
+        if getattr(self, "_backup_in_progress", False):
+            if not messagebox.askyesno(
+                    "备份进行中", "备份正在打包, 现在启动服务端会边写边打包, "
+                                  "备份可能不一致。仍要启动吗?"):
+                return
 
         server_dir = self._server_path()
         java = self.config.get("java_path", "java")
@@ -1961,26 +3491,88 @@ class ServerLauncher:
         if int(xms) > int(xmx):
             messagebox.showerror("内存设置错误", f"最小内存 ({xms} MB) 不能大于最大内存 ({xmx} MB), 请在设置里改好。")
             return
+        if HAS_PSUTIL:
+            try:
+                _phys = psutil.virtual_memory().total // 1048576
+                if int(xmx) > _phys * 0.9:
+                    if not messagebox.askyesno(
+                            "内存可能过大",
+                            f"最大内存 {xmx} MB 已接近或超过物理内存 {_phys} MB, "
+                            f"可能导致整机卡死。仍要启动吗?"):
+                        return
+            except Exception:
+                pass
         ok_java, _ver = self._check_java(java)
         if not ok_java:
             return
+        _jm = getattr(self, "_java_major", None)
+        _mc = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?",
+                        str(self.config.get("server_jar", "")))
+        if _jm and _mc and int(_mc.group(1)) == 1:
+            _minor = int(_mc.group(2))
+            _patch = int(_mc.group(3) or 0)
+            _need = 8 if _minor <= 16 else 16 if _minor == 17 else \
+                21 if (_minor, _patch) >= (20, 5) else 17
+            if _jm < _need:
+                if not messagebox.askyesno(
+                        "Java 版本不匹配",
+                        f"核心看起来是 1.{_minor} 版本, 需要 Java {_need} 或更高, "
+                        f"当前是 Java {_jm}, 大概率启动失败。\n仍要继续吗?"):
+                    return
+            elif _minor <= 16 and _jm >= 21:
+                if not messagebox.askyesno(
+                        "Java 版本不匹配",
+                        f"核心看起来是 1.{_minor} 老版本, 用 Java {_jm} 跑老 Forge/插件"
+                        f"经常出问题, 一般用 Java 8/11/17。\n仍要继续吗?"):
+                    return
+        if getattr(self, "_java_is_openj9", False) and "G1" in str(jvm_args):
+            if not messagebox.askyesno(
+                    "JVM 参数不兼容",
+                    "检测到 OpenJ9 的 Java, 而 JVM 参数里有 HotSpot 的 G1GC 参数"
+                    "(如推荐参数), OpenJ9 不认识会直接启动失败。\n\n"
+                    "建议在设置里清空 JVM 参数。仍要继续启动吗?"):
+                return
         if not self._ensure_eula(server_dir):
             return
 
         mode, forge_ver, win_args, args_ref = self._detect_launch_mode(server_dir)
+        if mode == "args":
+            # 目录里残留旧 Forge 的 libraries 时不能劫持核心选择:
+            # 用户选了存在的非 Forge/NeoForge jar, 就按那个 jar 启动
+            jar_raw = str(self.config.get("server_jar", ""))
+            jar_path = jar_raw if os.path.isabs(jar_raw) else os.path.join(server_dir, jar_raw)
+            jar_lower = os.path.basename(jar_raw).lower()
+            if os.path.isfile(jar_path) and "forge" not in jar_lower:
+                self.log(f"检测到 Forge 参数文件, 但设置里选的是 {os.path.basename(jar_raw)}, "
+                         f"按所选核心启动 (想用 Forge 请在设置里选 forge 核心)", "warn")
+                mode = "jar"
 
         if mode == "args":
             # ──── 新版 Forge（参数文件模式）────
             # 写入 user_jvm_args.txt
             jvm_file = os.path.join(server_dir, "user_jvm_args.txt")
+            kept = []
+            if os.path.isfile(jvm_file):
+                try:
+                    with open(jvm_file, "r", encoding="utf-8", errors="replace") as f:
+                        for ln in f.read().splitlines():
+                            s = ln.strip()
+                            if s.startswith("-Xms") or s.startswith("-Xmx"):
+                                continue   # 这两行归启动器管
+                            kept.append(ln)
+                except Exception:
+                    pass
             lines = [f"-Xms{xms}M", f"-Xmx{xmx}M"]
             if jvm_args:
-                lines.extend(__import__("shlex").split(jvm_args))
+                lines.extend(_split_args(jvm_args))
+            lines.extend(kept)
             try:
                 with open(jvm_file, "w", encoding="utf-8") as f:
                     f.write("\n".join(lines) + "\n")
             except Exception as e:
-                self.log(f"写入 JVM 参数失败: {e}", "error")
+                messagebox.showerror("写入失败",
+                                     f"写入 user_jvm_args.txt 失败, 已取消启动:\n{e}")
+                return
 
             cmd = [java,
                    "@user_jvm_args.txt",
@@ -2005,11 +3597,27 @@ class ServerLauncher:
 
             cmd = [java, f"-Xms{xms}M", f"-Xmx{xmx}M"]
             if jvm_args:
-                cmd.extend(__import__("shlex").split(jvm_args))
+                cmd.extend(_split_args(jvm_args))
             cmd.extend(["-jar", jar, "nogui"])
 
             self.log(f"启动模式: 传统 JAR", "info")
 
+        _jar_lower = str(self.config.get("server_jar", "")).lower()
+        _core = ("NeoForge" if mode == "args" and "neoforge" in str(args_ref)
+                 else "Forge" if mode == "args" or "forge" in _jar_lower
+                 else "Fabric" if "fabric" in _jar_lower
+                 else "Quilt" if "quilt" in _jar_lower
+                 else "Paper" if "paper" in _jar_lower or "purpur" in _jar_lower
+                 else "Spigot" if "spigot" in _jar_lower else "原版/其他")
+        _mods_dir = os.path.join(server_dir, "mods")
+        _mod_count = 0
+        if os.path.isdir(_mods_dir):
+            try:
+                _mod_count = sum(1 for f in os.listdir(_mods_dir)
+                                 if f.lower().endswith(".jar"))
+            except Exception:
+                pass
+        self.log(f"核心类型: {_core}" + (f", mods 文件夹 {_mod_count} 个 mod" if _mod_count else ""), "info")
         self.log(f"工作目录: {server_dir}", "info")
         self.log(f"启动命令: {' '.join(cmd)}", "info")
         self.log("正在启动服务端...", "info")
@@ -2035,27 +3643,45 @@ class ServerLauncher:
             self._set_ui_state("running")
 
             # 读取线程
-            self.reader_thread = threading.Thread(target=self._read_output, daemon=True)
+            self._saw_stopping = False
+            self._saw_watchdog = False
+            self.reader_thread = threading.Thread(
+                target=self._read_output, args=(self.process,), daemon=True)
             self.reader_thread.start()
 
             # 进程监控线程
-            self.monitor_thread = threading.Thread(target=self._monitor_process, daemon=True)
+            self.monitor_thread = threading.Thread(
+                target=self._monitor_process, args=(self.process,), daemon=True)
             self.monitor_thread.start()
 
         except Exception as e:
             self.log(f"启动失败: {e}", "error")
             messagebox.showerror("启动失败", str(e))
 
-    def _read_output(self):
+    def _read_output(self, proc=None):
         """异步读取进程输出 (二进制逐行, UTF-8 优先、本地编码兜底解码)"""
+        proc = proc or self.process
         local_enc = locale.getpreferredencoding(False) or "utf-8"
         try:
-            for raw in iter(self.process.stdout.readline, b""):
+            for raw in iter(proc.stdout.readline, b""):
+                if proc is not self.process:
+                    break   # 已经是新进程了, 旧线程退出
                 if not self.running:
                     break
                 line = _decode_server_line(raw, local_enc)
                 line = line.rstrip("\n\r")
                 if line:
+                    if "Stopping server" in line or "Stopping the server" in line:
+                        self._saw_stopping = True
+                    if "Watchdog" in line and "stopped responding" in line:
+                        self._saw_watchdog = True
+                    if "unknown command" in line.lower() and \
+                            time.time() - getattr(self, "_last_tps_probe", 0) < 5:
+                        self._tps_disabled = True   # 核心不支持 tps, 不再周期性误发
+                    if any(m in line for m in ("Saved the world", "Saved the game",
+                                                "All chunks are saved",
+                                                "Saved the server")):
+                        self._save_done_event.set()
                     level = self._classify_line(line)
                     self.log(line, level)
                     # 检测玩家加入/离开
@@ -2130,17 +3756,32 @@ class ServerLauncher:
                 pass
 
 
-    def _monitor_process(self):
+    def _monitor_process(self, proc=None):
         """监控进程退出"""
-        self.process.wait()
+        proc = proc or self.process
+        proc.wait()
+        if proc is not self.process:
+            return   # 强杀后已启动新进程, 旧监控线程不要动新进程状态
         self.running = False
         self.start_time = None
         self.tps = 0.0
         self._player_names = set()
-        exit_code = self.process.returncode
+        exit_code = proc.returncode
 
         self.log(f"服务端已退出 (exit code: {exit_code})",
                  "success" if exit_code == 0 else "error")
+        if exit_code != 0 or getattr(self, "_saw_watchdog", False):
+            try:
+                _crash_dir = self._server_path("crash-reports")
+                if os.path.isdir(_crash_dir):
+                    _reports = [os.path.join(_crash_dir, f)
+                                for f in os.listdir(_crash_dir) if f.endswith(".txt")]
+                    if _reports:
+                        _latest = max(_reports, key=os.path.getmtime)
+                        if time.time() - os.path.getmtime(_latest) < 300:
+                            self.log(f"崩溃报告: {os.path.abspath(_latest)}", "warn")
+            except Exception:
+                pass
 
         self.root.after(0, lambda: self._set_ui_state("stopped"))
 
@@ -2153,7 +3794,21 @@ class ServerLauncher:
             return
 
         # 自动重启 (仅崩溃/异常退出; 主动停止不重启)
+        # 防崩溃循环: 起不来还无限重启会把日志和磁盘写爆, 10 分钟内最多 5 次
+        now = time.time()
+        self._auto_restart_times = [t for t in getattr(self, "_auto_restart_times", [])
+                                    if now - t < 600]
+        if self.config.get("auto_restart") and not self.restarting and not self._intentional_stop \
+                and len(self._auto_restart_times) >= 5:
+            self.log("[警告] 10 分钟内已自动重启 5 次仍异常退出, 停止自动重启, 请检查服务端日志", "error")
+            return
+        _normal_stop = exit_code == 0 and getattr(self, "_saw_stopping", False) \
+            and not getattr(self, "_saw_watchdog", False)
+        if _normal_stop and self.config.get("auto_restart") and not self._intentional_stop:
+            self.log("服务端正常关闭, 不自动重启", "info")
+            return
         if self.config.get("auto_restart") and not self.restarting and not self._intentional_stop:
+            self._auto_restart_times.append(now)
             delay = self.config.get("restart_delay", 10)
             self.log(f"将在 {delay} 秒后自动重启...", "warn")
             for i in range(delay, 0, -1):
@@ -2172,7 +3827,9 @@ class ServerLauncher:
         self.restarting = False
         self.log("正在停止服务端...", "warn")
         if not self._write_stdin("stop"):
-            self._force_kill()
+            self._force_kill(confirm=False)
+        else:
+            self._watch_stop_timeout(self.process)
 
     def _restart_server(self):
         if not self.running:
@@ -2185,21 +3842,58 @@ class ServerLauncher:
         self._intentional_stop = False
         self.log("正在重启服务端 (等当前进程完全退出后自动启动)...", "warn")
         if not self._write_stdin("stop"):
-            self._force_kill()
+            # 写失败也保留重启意图: 强杀后由监控线程拉起
+            self._restart_pending = True
+            self._force_kill(confirm=False)
+            self._restart_pending = True
+            self._intentional_stop = False
+        else:
+            self._watch_stop_timeout(self.process)
 
-    def _force_kill(self):
+    def _force_kill(self, confirm=True):
+        if confirm and self.running and not messagebox.askyesno(
+                "强制结束", "强制结束会直接杀掉服务端进程, 未保存的数据会丢失。\n"
+                            "确定要强制结束吗?"):
+            return
         self._intentional_stop = True
         self._restart_pending = False
-        if self.process:
+        proc = self.process
+        if proc:
             try:
-                self.process.kill()
+                proc.kill()
                 self.log("已强制终止进程", "error")
             except Exception:
                 pass
-            self.running = False
-            self.start_time = None
-            self.tps = 0.0
-            self._set_ui_state("stopped")
+            # 等进程真正退出再置 stopped, 防止立刻重启时新旧进程串台
+            def _wait_dead():
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                if proc is self.process:
+                    self.running = False
+                    self.start_time = None
+                    self.tps = 0.0
+                    self.root.after(0, lambda: self._set_ui_state("stopped"))
+            threading.Thread(target=_wait_dead, daemon=True).start()
+
+    def _watch_stop_timeout(self, proc):
+        """stop 后 60 秒还没退出, 问用户是否强杀 (服务端卡死时不无限挂着)。"""
+        def _check():
+            try:
+                proc.wait(timeout=60)
+                return
+            except Exception:
+                pass
+            if proc is self.process and self.running:
+                def _ask():
+                    if messagebox.askyesno(
+                            "服务端无响应",
+                            "停止命令发出 60 秒了服务端还没退出, 可能卡死了。\n"
+                            "要强制结束吗? 未保存的数据会丢失。"):
+                        self._force_kill(confirm=False)
+                self.root.after(0, _ask)
+        threading.Thread(target=_check, daemon=True).start()
 
     def _send_command(self, event=None):
         cmd = self.cmd_entry.get().strip()
@@ -2212,18 +3906,19 @@ class ServerLauncher:
         self.cmd_entry.delete(0, "end")
 
     def _set_ui_state(self, state):
+        self._ui_state = state
         if state == "running":
-            self.start_btn.config(state="disabled")
-            self.stop_btn.config(state="normal")
-            self.restart_btn.config(state="normal")
-            self._draw_dot("#2e7d32")
-            self.status_label.config(text="运行中", foreground="#2e7d32")
+            self.start_btn.set_enabled(False, "运行中")
+            self.stop_btn.set_enabled(True, "可停止")
+            self.restart_btn.set_enabled(True, "可重启")
+            self._draw_dot(_c("#7bc47f"))
+            self.status_label.config(text="运行中", foreground=_c("#7bc47f"))
         else:
-            self.start_btn.config(state="normal")
-            self.stop_btn.config(state="disabled")
-            self.restart_btn.config(state="disabled")
-            self._draw_dot("red")
-            self.status_label.config(text="已停止", foreground="#b3261e")
+            self.start_btn.set_enabled(True, "可启动")
+            self.stop_btn.set_enabled(False, "")
+            self.restart_btn.set_enabled(False, "")
+            self._draw_dot(_c("#ff9d97"))
+            self.status_label.config(text="已停止", foreground=_c("#ff9d97"))
 
     # ──── 备份 ────
     def _do_backup(self):
@@ -2270,20 +3965,76 @@ class ServerLauncher:
 
         was_running = self.running and self.process and self.process.stdin
         def _do():
+            if not self._backup_lock.acquire(blocking=False):
+                self.log("已有备份正在进行, 跳过本次", "warn")
+                return
+            saved_off = False
+            self._backup_in_progress = True
             try:
                 if was_running:
-                    # 让服务端先落盘并暂停存档, 避免打包到写一半的 region 文件
-                    if self._write_stdin("save-off") and self._write_stdin("save-all flush"):
-                        time.sleep(3)
-                stored_exts = {".mca", ".dat", ".nbt", ".zip", ".jar"}
-                with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    # 先暂停自动存档, 再触发一次存档并等它真正落盘。
+                    # 注意: 绝不能用 save-all flush —— 1.8 服务端会逐 region
+                    # 打印 All chunks are saved, 能把 latest.log 写到 GB 级
+                    # 并触发 Watchdog 强停。普通 save-all 所有版本都认。
+                    if self._write_stdin("save-off"):
+                        saved_off = True
+                        self._save_done_event.clear()
+                        if self._write_stdin("save-all"):
+                            _mods = os.path.join(server_dir, "mods")
+                            _wait = 60 if os.path.isdir(_mods) and os.listdir(_mods) else 15
+                            if not self._save_done_event.wait(_wait):
+                                self.log(f"等待保存完成超时({_wait}s), 继续打包", "warn")
+                stored_exts = {".mca", ".mcc", ".dat", ".nbt", ".zip", ".jar"}
+                backup_root_abs = os.path.abspath(backup_root)
+                tmp_path = backup_path + ".tmp"
+                with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
                     for world_dir in world_dirs:
                         for root, dirs, files in os.walk(world_dir):
+                            # 不把备份目录自己打包进去
+                            dirs[:] = [d for d in dirs
+                                       if os.path.abspath(os.path.join(root, d)) != backup_root_abs]
                             for f in files:
+                                if f == "session.lock":
+                                    continue
                                 fp = os.path.join(root, f)
+                                if os.path.abspath(fp) == os.path.abspath(backup_path):
+                                    continue
+                                try:
+                                    os.stat(fp)
+                                except OSError:
+                                    continue   # 扫描期间消失的文件跳过
                                 arc = os.path.relpath(fp, server_dir)
                                 ct = zipfile.ZIP_STORED if os.path.splitext(f)[1].lower() in stored_exts else zipfile.ZIP_DEFLATED
-                                zf.write(fp, arc, compress_type=ct)
+                                try:
+                                    zf.write(fp, arc, compress_type=ct)
+                                except (OSError, FileNotFoundError):
+                                    continue
+                # mod 服还原光有世界不够: 把 config 目录和 mod 清单一起打进去
+                # (mods 本体可能几个 GB, 不打包, 只记清单方便对照版本)
+                try:
+                    with zipfile.ZipFile(tmp_path, "a", zipfile.ZIP_DEFLATED) as zf:
+                        _cfg_dir = os.path.join(server_dir, "config")
+                        if os.path.isdir(_cfg_dir):
+                            for _root, _dirs, _files in os.walk(_cfg_dir):
+                                for _f in _files:
+                                    _fp = os.path.join(_root, _f)
+                                    try:
+                                        zf.write(_fp, os.path.relpath(_fp, server_dir))
+                                    except OSError:
+                                        continue
+                        _mods_dir = os.path.join(server_dir, "mods")
+                        if os.path.isdir(_mods_dir):
+                            _mod_names = sorted(
+                                f for f in os.listdir(_mods_dir)
+                                if f.lower().endswith(".jar"))
+                            if _mod_names:
+                                zf.writestr("modlist.txt",
+                                            "\n".join(_mod_names) + "\n")
+                                self.log(f"备份附带 config 目录和 mod 清单 "
+                                         f"({len(_mod_names)} 个 mod, 本体未打包)", "info")
+                except Exception:
+                    pass
+                os.replace(tmp_path, backup_path)
                 size = os.path.getsize(backup_path)
                 # 只保留最近 backup_keep 份, 自动删旧备份防磁盘塞满
                 try:
@@ -2301,10 +4052,16 @@ class ServerLauncher:
                 self.log(f"   路径: {os.path.abspath(backup_path)}", "info")
                 self.backup_history.append((backup_name, size, ts))
             except Exception as e:
+                try:
+                    os.remove(backup_path + ".tmp")
+                except Exception:
+                    pass
                 self.log(f"备份失败: {e}", "error")
             finally:
-                if was_running:
+                self._backup_in_progress = False
+                if saved_off and self.running:
                     self._write_stdin("save-on")
+                self._backup_lock.release()
 
         threading.Thread(target=_do, daemon=True).start()
 
@@ -2321,12 +4078,22 @@ class ServerLauncher:
         except Exception as e:
             self.log(f"打开目录失败: {e}", "error")
 
+    def _cleanup_icon_tmp(self):
+        path = getattr(self, "_icon_tmp_path", None)
+        if path:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            self._icon_tmp_path = None
+
     def _on_close(self):
         if self._closing:
             return
         if not self.running:
             if self.web_server:
                 self.web_server.stop()
+            self._cleanup_icon_tmp()
             self.root.destroy()
             return
         if not messagebox.askyesno("确认退出", "服务端正在运行，确定要退出吗？\n退出前会自动停止服务端 (最多等 30 秒存档)。"):
@@ -2354,6 +4121,7 @@ class ServerLauncher:
                     self.web_server.stop()
                 except Exception:
                     pass
+            self._cleanup_icon_tmp()
             self.root.after(0, self.root.destroy)
 
         threading.Thread(target=_wait_and_close, daemon=True).start()
@@ -2366,9 +4134,9 @@ class ServerLauncher:
             try:
                 sd = self._server_path()
                 jar_name = str(self.config.get("server_jar", "")).lower()
-                if (os.path.isfile(os.path.join(sd, "spigot.yml"))
-                        or os.path.isfile(os.path.join(sd, "config", "paper-global.yml"))
-                        or any(k in jar_name for k in ("paper", "spigot", "purpur"))):
+                if not getattr(self, "_tps_disabled", False) and \
+                        any(k in jar_name for k in ("paper", "spigot", "purpur")):
+                    self._last_tps_probe = time.time()
                     self._write_stdin("tps")
             except Exception:
                 pass
