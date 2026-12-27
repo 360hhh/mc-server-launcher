@@ -55,7 +55,7 @@ except ImportError:
 
 # ──── 常量 ────
 APP_NAME = "MC Server Launcher"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 APP_AUTHOR = "360hhh"
 CONFIG_FILE = "launcher_config.json"
 
@@ -3222,7 +3222,7 @@ class ServerLauncher:
             "第一次使用, 先确认三件事:\n\n"
             "1. 这个脚本要放在服务端根目录, 和核心 jar (如 spigot-1.19.1.jar) 同一层。\n"
             "2. 在「设置」里选好核心 jar 和 Java。Java 版本要和服务端匹配: "
-            "1.18–1.20.4 用 Java 17, 1.20.5 起用 Java 21。\n"
+            "1.18–1.20.4 用 Java 17, 1.20.5–1.21.x 用 Java 21, 26.x 用 Java 25。\n"
             "3. 内存按机器情况填, 人少时默认 1024 / 4096 MB 就够, JVM 参数可以先留空。\n\n"
             "都确认好之后, 点主界面的「启动」就可以了。\n"
             "这个引导只出现一次, 以后想看说明点主界面的「使用说明」。"
@@ -3405,7 +3405,7 @@ class ServerLauncher:
                                encoding="utf-8", errors="replace", timeout=10)
             text_out = (r.stderr or "") + (r.stdout or "")
         except FileNotFoundError:
-            messagebox.showerror("找不到 Java", f"找不到 Java 可执行文件:\n{java}\n\n请在设置里选择正确的 java.exe, 新版服务端一般需要 Java 21。")
+            messagebox.showerror("找不到 Java", f"找不到 Java 可执行文件:\n{java}\n\n请在设置里选择正确的 java.exe, 新版服务端一般需要 Java 21, 26.x 服务端需要 Java 25。")
             return False, ""
         except Exception as e:
             self.log(f"[警告] Java 检测失败: {e}", "warn")
@@ -3419,7 +3419,7 @@ class ServerLauncher:
             self._java_major = major
             self.log(f"Java 版本: {major} ({text_out.splitlines()[0] if text_out.splitlines() else ''})", "info")
             if major < 17:
-                self.log("[提示] Java 版本低于 17: 1.18+ 服务端需要 17, 1.20.5+ 需要 21, 版本不对会启动失败。", "warn")
+                self.log("[提示] Java 版本低于 17: 1.18+ 服务端需要 17, 1.20.5+ 需要 21, 26.x 需要 25, 版本不对会启动失败。", "warn")
             return True, str(major)
         return True, ""
 
@@ -3508,6 +3508,12 @@ class ServerLauncher:
         _jm = getattr(self, "_java_major", None)
         _mc = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?",
                         str(self.config.get("server_jar", "")))
+        if _jm and _mc and int(_mc.group(1)) >= 26 and _jm < 25:
+            if not messagebox.askyesno(
+                    "Java 版本不匹配",
+                    f"核心看起来是 {int(_mc.group(1))}.x 版本, 需要 Java 25 或更高, "
+                    f"当前是 Java {_jm}, 大概率启动失败。\n仍要继续吗?"):
+                return
         if _jm and _mc and int(_mc.group(1)) == 1:
             _minor = int(_mc.group(2))
             _patch = int(_mc.group(3) or 0)

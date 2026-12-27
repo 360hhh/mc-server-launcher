@@ -29,7 +29,7 @@
 
 - Windows（在中文 Windows 上开发和实测）
 - Python 3（自带 tkinter 即可，无需额外安装）
-- Java：版本要和服务端核心匹配。例如 Minecraft 1.18–1.20.4 用 Java 17，1.20.5 起需要 Java 21
+- Java：版本要和服务端核心匹配。例如 Minecraft 1.18–1.20.4 用 Java 17，1.20.5–1.21.x 需要 Java 21，26.x 需要 Java 25
 - 可选：`pip install cryptography` 后网页远程控制台可使用 HTTPS；不装则自动退回 HTTP
 
 实测环境：Spigot 1.19.1 + Zulu Java 17 + Windows，5 人小服。其他核心（Paper、Purpur、Forge、NeoForge、Fabric、Quilt）代码里有相应处理，但没有逐一实测。
@@ -90,7 +90,7 @@ A single-file Python GUI launcher for running a small Minecraft server (for exam
 
 - Windows (developed and tested on Chinese Windows)
 - Python 3 (bundled tkinter is enough, nothing extra to install)
-- Java matching your server version, e.g. Java 17 for Minecraft 1.18–1.20.4, Java 21 for 1.20.5+
+- Java matching your server version, e.g. Java 17 for Minecraft 1.18–1.20.4, Java 21 for 1.20.5–1.21.x, Java 25 for 26.x
 - Optional: `pip install cryptography` enables HTTPS for the web remote console; without it, it falls back to HTTP
 
 Tested with Spigot 1.19.1 + Zulu Java 17 on Windows, a 5-player server. Paper, Purpur, Forge, NeoForge, Fabric, and Quilt have handling in the code but have not each been tested.
